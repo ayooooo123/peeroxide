@@ -1,9 +1,10 @@
 name: Audit gates
 
-# Enforces audit gates G1 (cross-maker review), G2 (no swallowed errors), and
-# G12 (Model: commit trailers) on new code only.
+# Enforces audit gates G1 (exact-head cross-maker review attribution), G2 (no swallowed errors),
+# and G12 (Model: commit trailers) on new code only.
 # Upstream code is baselined untouched; pre-gate PRs stay green across rebases via
-# pr.created_at < cutoff; outside-author (upstream sync) and bot commits are skipped at runtime.
+# pr.created_at < first-parent merge cutoff; authenticated outside-author (upstream sync) and
+# [bot] commits skip new-code checks while baseline-file ratchets always run unconditionally.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
@@ -25,14 +26,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: Check Model trailers and Lead-model
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci/check_model_trailers.py --base "${{ github.event.pull_request.base.sha }}"
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/check_model_trailers.py --base "$BASE"
 
   cross-maker-review:
     name: "G1: Cross-maker review"
@@ -40,28 +42,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - name: Check cross-maker review
+      - name: Check cross-maker review attribution
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci/check_cross_maker_review.py --base "${{ github.event.pull_request.base.sha }}"
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/check_cross_maker_review.py --base "$BASE"
 
   swallowed-errors:
     name: "G2: No swallowed errors"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - name: Install ast-grep
         run: npm install --global @ast-grep/cli@0.50.0
       - name: Test audit ast-grep rules
-        run: ast-grep test -c sgconfig.audit.yml --skip-snapshot-tests
+        run: ast-grep test -c sgconfig.audit.yml
+      - name: Run audit gate Python control tests
+        run: python3 -m unittest -v scripts/ci/test_audit_gates.py
       - name: Check G2 ast-grep baseline (discarded I/O Results)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
