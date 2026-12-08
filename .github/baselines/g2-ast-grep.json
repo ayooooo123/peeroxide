@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "ast-grep",
+  "rules": [
+    "no-discarded-io-result"
+  ],
+  "total": 27,
+  "files": {
+    "libudx/src/native/socket.rs": {
+      "no-discarded-io-result": 2
+    },
+    "libudx/src/native/stream.rs": {
+      "no-discarded-io-result": 4
+    },
+    "libudx/src/native/udp.rs": {
+      "no-discarded-io-result": 2
+    },
+    "peeroxide-cli/src/cmd/chat/nexus.rs": {
+      "no-discarded-io-result": 4
+    },
+    "peeroxide-cli/src/cmd/chat/tui/terminal.rs": {
+      "no-discarded-io-result": 3
+    },
+    "peeroxide-cli/src/cmd/cp.rs": {
+      "no-discarded-io-result": 1
+    },
+    "peeroxide-cli/src/cmd/deaddrop/v2/fetch.rs": {
+      "no-discarded-io-result": 3
+    },
+    "peeroxide-dht/src/holepuncher.rs": {
+      "no-discarded-io-result": 1
+    },
+    "peeroxide-dht/src/hyperdht.rs": {
+      "no-discarded-io-result": 6
+    },
+    "peeroxide/src/swarm.rs": {
+      "no-discarded-io-result": 1
+    }
+  }
+}
