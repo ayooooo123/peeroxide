@@ -16,3 +16,5 @@ docs/book/
 *_TODOS.md
 *_TODO.md
 .DS_Store
+__pycache__/
+*.pyc

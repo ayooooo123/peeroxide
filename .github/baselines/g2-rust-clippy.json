@@ -1,0 +1,270 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "clippy",
+  "rules": [
+    "clippy::let_underscore_future",
+    "clippy::let_underscore_must_use"
+  ],
+  "total": 604,
+  "files": {
+    "libudx/src/native/async_stream.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "libudx/src/native/socket.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "libudx/src/native/stream.rs": {
+      "clippy::let_underscore_must_use": 36
+    },
+    "libudx/src/native/udp.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "libudx/tests/async_stream.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "libudx/tests/change_remote.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "libudx/tests/common/proxy.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "libudx/tests/errors.rs": {
+      "clippy::let_underscore_must_use": 8
+    },
+    "libudx/tests/firewall_hook.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "libudx/tests/keepalive_interop.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "libudx/tests/mtu_probing.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "libudx/tests/multiplexing.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "libudx/tests/network_sim.rs": {
+      "clippy::let_underscore_must_use": 10
+    },
+    "libudx/tests/receive_window.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "libudx/tests/relay.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "libudx/tests/socket.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "libudx/tests/stream_interop.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "libudx/tests/stream_lifecycle.rs": {
+      "clippy::let_underscore_must_use": 12
+    },
+    "libudx/tests/stream_relay.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "libudx/tests/throughput.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "libudx/tests/udx_interop.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "libudx/tests/wire_compat.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "peeroxide-cli/src/cmd/announce.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "peeroxide-cli/src/cmd/chat/inbox.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/src/cmd/chat/inbox_cmd.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/src/cmd/chat/mod.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/src/cmd/chat/nexus.rs": {
+      "clippy::let_underscore_must_use": 15
+    },
+    "peeroxide-cli/src/cmd/chat/ordering.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide-cli/src/cmd/chat/post.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide-cli/src/cmd/chat/publisher.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/src/cmd/chat/reader.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "peeroxide-cli/src/cmd/chat/session.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "peeroxide-cli/src/cmd/chat/tui/interactive.rs": {
+      "clippy::let_underscore_must_use": 22
+    },
+    "peeroxide-cli/src/cmd/chat/tui/line.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/src/cmd/chat/tui/mod.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/src/cmd/chat/tui/status.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide-cli/src/cmd/chat/tui/terminal.rs": {
+      "clippy::let_underscore_must_use": 12
+    },
+    "peeroxide-cli/src/cmd/cp.rs": {
+      "clippy::let_underscore_must_use": 64
+    },
+    "peeroxide-cli/src/cmd/deaddrop/mod.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "peeroxide-cli/src/cmd/deaddrop/progress/bar.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/src/cmd/deaddrop/progress/log.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide-cli/src/cmd/deaddrop/v1.rs": {
+      "clippy::let_underscore_must_use": 34
+    },
+    "peeroxide-cli/src/cmd/deaddrop/v2/fetch.rs": {
+      "clippy::let_underscore_must_use": 9
+    },
+    "peeroxide-cli/src/cmd/deaddrop/v2/publish.rs": {
+      "clippy::let_underscore_must_use": 9
+    },
+    "peeroxide-cli/src/cmd/lookup.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "peeroxide-cli/src/cmd/node.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/src/cmd/ping.rs": {
+      "clippy::let_underscore_must_use": 7
+    },
+    "peeroxide-cli/src/cmd/relay.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/tests/chat_integration.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "peeroxide-cli/tests/live_commands.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-cli/tests/local_commands.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "peeroxide-dht/examples/relay_soak.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/src/blind_relay.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "peeroxide-dht/src/holepuncher.rs": {
+      "clippy::let_underscore_must_use": 11
+    },
+    "peeroxide-dht/src/hyperdht.rs": {
+      "clippy::let_underscore_must_use": 51
+    },
+    "peeroxide-dht/src/nat.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/src/protomux.rs": {
+      "clippy::let_underscore_must_use": 10
+    },
+    "peeroxide-dht/src/query.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/src/relay_service.rs": {
+      "clippy::let_underscore_must_use": 8
+    },
+    "peeroxide-dht/src/rpc.rs": {
+      "clippy::let_underscore_must_use": 37
+    },
+    "peeroxide-dht/src/secret_stream.rs": {
+      "clippy::let_underscore_must_use": 8
+    },
+    "peeroxide-dht/src/socket_pool.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/tests/blind_relay_interop.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/tests/dht_interop.rs": {
+      "clippy::let_underscore_must_use": 8
+    },
+    "peeroxide-dht/tests/holepunch_server_interop.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "peeroxide-dht/tests/hyperdht_connect_interop.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide-dht/tests/hyperdht_interop.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "peeroxide-dht/tests/live_announce_lookup.rs": {
+      "clippy::let_underscore_must_use": 9
+    },
+    "peeroxide-dht/tests/live_bootstrap.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/tests/mutable_put_signed_interop.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide-dht/tests/peartube_api.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/tests/protomux_interop.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/tests/raw_stream_api.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "peeroxide-dht/tests/relay_encrypted.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide-dht/tests/relay_upgrade_interop.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "peeroxide-dht/tests/secret_stream_interop.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/tests/secret_stream_udx_throughput.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide-dht/tests/suspend_resume.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide-dht/tests/suspend_resume_interop.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "peeroxide/examples/relay_test.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "peeroxide/src/peer_discovery.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide/src/swarm.rs": {
+      "clippy::let_underscore_must_use": 40
+    },
+    "peeroxide/tests/hyperswarm_interop.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "peeroxide/tests/reconnect_after_close.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "peeroxide/tests/relay_upgrade_swarm_interop.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "peeroxide/tests/server_handshake_dedup.rs": {
+      "clippy::let_underscore_must_use": 2
+    }
+  }
+}
