@@ -106,8 +106,19 @@ impl ConnectionWatch {
 }
 
 /// Node's default `relayThrough` function: `(force || dht.randomized) ? relay : null`.
-fn relay_for_dial(cfg: Option<[u8; 32]>, force: bool, randomized: bool) -> Option<[u8; 32]> {
-    cfg.filter(|_| force || randomized)
+///
+/// When `list` is non-empty, selects a random relay key from `list`; otherwise
+/// falls back to `cfg`.
+fn relay_for_dial(
+    cfg: Option<[u8; 32]>,
+    list: &[[u8; 32]],
+    force: bool,
+    randomized: bool,
+) -> Option<[u8; 32]> {
+    if !(force || randomized) {
+        return None;
+    }
+    peeroxide_dht::hyperdht::select_relay_key(cfg, list)
 }
 
 /// Node's connect `onerror` (`shouldForceRelaying`): a holepunch failure with a relay
@@ -170,6 +181,12 @@ pub struct SwarmConfig {
     pub key_pair: Option<KeyPair>,
     /// Underlying HyperDHT configuration.
     pub dht: HyperDhtConfig,
+    /// Known DHT node addresses used to seed the underlying DHT routing table on
+    /// startup alongside bootstrap nodes (forwarded to `DhtConfig::nodes`).
+    pub nodes: Vec<Ipv4Peer>,
+    /// Defer randomized NAT hole-punches for the 20 s cooldown on startup and
+    /// immediately after resume (forwarded to `DhtConfig::defer_random_punch`).
+    pub defer_random_punch: bool,
     /// Return after binding instead of waiting for bootstrap (default `false`).
     /// Topic discovery still waits for bootstrap before its first announce or lookup.
     pub eager: bool,
@@ -187,6 +204,11 @@ pub struct SwarmConfig {
     /// `FIREWALL_RANDOM`, and a server only advertises it in its handshake
     /// replies when its own NAT is randomized.
     pub relay_through: Option<[u8; 32]>,
+    /// Candidate blind-relay public keys for randomized per-dial and
+    /// per-server-handshake selection. When non-empty, each relayed dial or
+    /// server handshake chooses a random key from this list instead of falling
+    /// back to [`Self::relay_through`].
+    pub relay_through_list: Vec<[u8; 32]>,
     /// Socket address of the relay node. When provided alongside `relay_through`,
     /// the server connects to the relay directly instead of discovering it via DHT.
     pub relay_address: Option<std::net::SocketAddr>,
@@ -210,11 +232,14 @@ impl Default for SwarmConfig {
         Self {
             key_pair: None,
             dht: HyperDhtConfig::default(),
+            nodes: Vec::new(),
+            defer_random_punch: false,
             eager: false,
             max_peers: DEFAULT_MAX_PEERS,
             max_parallel: DEFAULT_MAX_PARALLEL,
             firewall: 0,
             relay_through: None,
+            relay_through_list: Vec::new(),
             relay_address: None,
             peer_firewall: None,
             local_connection: true,
@@ -322,6 +347,14 @@ impl SwarmHandle {
     ///   establishment instead.
     pub fn dht(&self) -> &HyperDhtHandle {
         &self.dht
+    }
+
+    /// Export up to `limit` known nodes from the swarm's underlying DHT routing
+    /// table (preferring the most recently seen nodes, deduplicated).
+    ///
+    /// Convenience wrapper around `self.dht().to_array(limit)`.
+    pub async fn dht_nodes(&self, limit: usize) -> Vec<Ipv4Peer> {
+        self.dht.to_array(limit).await
     }
 
     /// The Ed25519 key pair identifying this swarm node.
@@ -571,8 +604,15 @@ struct ActorConfig {
     max_peers: usize,
     max_parallel: usize,
     relay_through: Option<[u8; 32]>,
+    relay_through_list: Vec<[u8; 32]>,
     local_connection: bool,
     eager: bool,
+}
+
+impl ActorConfig {
+    fn has_relay(&self) -> bool {
+        self.relay_through.is_some() || !self.relay_through_list.is_empty()
+    }
 }
 
 struct SwarmActor {
@@ -637,10 +677,15 @@ struct ConnectAttemptResult {
 /// Returns a background task handle, a control handle, and a receiver
 /// that yields each new [`SwarmConnection`].
 pub async fn spawn(
-    config: SwarmConfig,
+    mut config: SwarmConfig,
 ) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
     let key_pair = config.key_pair.unwrap_or_else(KeyPair::generate);
     let runtime = UdxRuntime::new()?;
+
+    if !config.nodes.is_empty() {
+        config.dht.dht.nodes.append(&mut config.nodes);
+    }
+    config.dht.dht.defer_random_punch |= config.defer_random_punch;
 
     let (dht_join, dht, _server_rx) = hyperdht::spawn(&runtime, config.dht).await?;
     if !config.eager {
@@ -680,6 +725,7 @@ pub async fn spawn(
         config.relay_through,
         config.relay_address,
     );
+    server_config.relay_through_list = config.relay_through_list.clone();
     // Hyperswarm `_handleFirewall`: our own key is always refused, then the
     // caller's firewall decides.
     let own_key = key_pair.public_key;
@@ -703,6 +749,7 @@ pub async fn spawn(
             max_peers: config.max_peers,
             max_parallel: config.max_parallel,
             relay_through: config.relay_through,
+            relay_through_list: config.relay_through_list,
             local_connection: config.local_connection,
             eager: config.eager,
         },
@@ -1048,10 +1095,7 @@ impl SwarmActor {
                     _ = &mut cancel_rx => return,
                 }
             }
-            run_discovery(
-                config, dht, key_pair, relays, events, cancel_rx, refresh_rx,
-            )
-            .await;
+            run_discovery(config, dht, key_pair, relays, events, cancel_rx, refresh_rx).await;
         });
 
         self.topics.insert(
@@ -1645,11 +1689,13 @@ impl SwarmActor {
             let mut connect_opts = peeroxide_dht::hyperdht::ConnectOpts::default();
             connect_opts.local_connection = self.config.local_connection;
             let relay_cfg = self.config.relay_through;
+            let relay_list = self.config.relay_through_list.clone();
 
             let task = tokio::spawn(async move {
                 let conn_runtime = UdxRuntime::shared(rh);
                 let randomized = dht.firewalled().await.ok() == Some(FIREWALL_RANDOM);
-                connect_opts.relay_through = relay_for_dial(relay_cfg, force_relaying, randomized);
+                connect_opts.relay_through =
+                    relay_for_dial(relay_cfg, &relay_list, force_relaying, randomized);
                 match dht
                     .connect_with_options(&key_pair, pk, &relay_addrs, &conn_runtime, connect_opts)
                     .await
@@ -1748,7 +1794,7 @@ impl SwarmActor {
             }
             Err(e) => {
                 if let Some(info) = self.peers.get_mut(&pk) {
-                    note_connect_error(info, self.config.relay_through.is_some(), &e);
+                    note_connect_error(info, self.config.has_relay(), &e);
                 }
                 self.schedule_retry(pk);
             }
@@ -1808,9 +1854,45 @@ mod tests {
     #[test]
     fn relay_dial_follows_node_relay_function() {
         let cfg = Some([9u8; 32]);
-        assert_eq!(relay_for_dial(cfg, false, false), None);
-        assert_eq!(relay_for_dial(cfg, true, false), cfg);
-        assert_eq!(relay_for_dial(cfg, false, true), cfg);
+        assert_eq!(relay_for_dial(cfg, &[], false, false), None);
+        assert_eq!(relay_for_dial(cfg, &[], true, false), cfg);
+        assert_eq!(relay_for_dial(cfg, &[], false, true), cfg);
+    }
+
+    #[test]
+    fn relay_dial_multi_relay_list_respects_force_and_randomized() {
+        let fallback = Some([9u8; 32]);
+        let list = [[1u8; 32], [2u8; 32], [3u8; 32]];
+
+        assert_eq!(relay_for_dial(fallback, &list, false, false), None);
+        assert_eq!(relay_for_dial(None, &list, false, false), None);
+
+        for (force, randomized) in [(true, false), (false, true), (true, true)] {
+            let mut seen = [false; 3];
+            for _ in 0..300 {
+                let chosen =
+                    relay_for_dial(fallback, &list, force, randomized).expect("relay selected");
+                assert_ne!(chosen, [9u8; 32], "list takes precedence over single relay");
+                let idx = list
+                    .iter()
+                    .position(|k| *k == chosen)
+                    .expect("chosen key must be in list");
+                seen[idx] = true;
+            }
+            assert!(
+                seen.iter().all(|&hit| hit),
+                "expected all relays to be sampled for force={force} randomized={randomized}: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn swarm_config_defaults_include_dht_cache_and_relay_fields() {
+        let cfg = SwarmConfig::default();
+        assert!(cfg.nodes.is_empty());
+        assert!(!cfg.defer_random_punch);
+        assert!(cfg.relay_through.is_none());
+        assert!(cfg.relay_through_list.is_empty());
     }
 
     #[test]

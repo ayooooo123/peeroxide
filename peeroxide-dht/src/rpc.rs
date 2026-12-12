@@ -83,6 +83,10 @@ pub enum DhtError {
 pub struct DhtConfig {
     /// Bootstrap node addresses.
     pub bootstrap: Vec<String>,
+    /// Known DHT node addresses used to seed the routing table on startup
+    /// alongside [`Self::bootstrap`] (e.g. nodes exported from a prior session
+    /// via [`DhtHandle::to_array`]).
+    pub nodes: Vec<Ipv4Peer>,
     /// Local port to bind.
     pub port: u16,
     /// Local host to bind.
@@ -95,6 +99,10 @@ pub struct DhtConfig {
     /// run unfirewalled (dht-rpc `quickFirewall`). `false` keeps a
     /// `firewalled` node firewalled even when it is reachable.
     pub quick_firewall: bool,
+    /// Defer randomized NAT hole-punches for the 20 s cooldown on startup and
+    /// immediately after [`DhtHandle::resume`], letting direct and relay paths
+    /// settle first.
+    pub defer_random_punch: bool,
     /// Query concurrency limit.
     pub concurrency: usize,
     /// Maximum query window size.
@@ -105,11 +113,13 @@ impl Default for DhtConfig {
     fn default() -> Self {
         Self {
             bootstrap: vec![],
+            nodes: Vec::new(),
             port: 0,
             host: "0.0.0.0".to_string(),
             ephemeral: None,
             firewalled: true,
             quick_firewall: true,
+            defer_random_punch: false,
             concurrency: 10,
             max_window: 80,
         }
@@ -297,6 +307,10 @@ enum DhtCommand {
     },
     TableSize {
         reply_tx: oneshot::Sender<usize>,
+    },
+    ToArray {
+        limit: usize,
+        reply: oneshot::Sender<Vec<Ipv4Peer>>,
     },
     Destroy {
         reply_tx: oneshot::Sender<Result<(), DhtError>>,
@@ -765,6 +779,22 @@ impl DhtHandle {
         rx.await.map_err(|_| DhtError::ChannelClosed)
     }
 
+    /// Export up to `limit` known nodes from the routing table, preferring the
+    /// most recently seen nodes and deduplicating by `(host, port)`.
+    ///
+    /// Returns an empty `Vec` if the DHT actor is no longer running.
+    pub async fn to_array(&self, limit: usize) -> Vec<Ipv4Peer> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(DhtCommand::ToArray { limit, reply: tx })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
     /// Destroys the running DHT node.
     pub async fn destroy(&self) -> Result<(), DhtError> {
         let (tx, rx) = oneshot::channel();
@@ -893,6 +923,7 @@ struct DhtNode {
     nat: Nat,
     quick_probe: QuickProbe,
     firewall_check: Option<FirewallCheck>,
+    random_punch_budget: Arc<Mutex<crate::holepuncher::RandomPunchBudget>>,
 }
 
 impl DhtNode {
@@ -1778,6 +1809,12 @@ impl DhtNode {
             return Ok(());
         }
         self.io.resume().await?;
+        if self.config.defer_random_punch {
+            self.random_punch_budget
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .defer_now();
+        }
         self.local_port = self.io.server_local_addr().await?.port();
         // dht-rpc always refreshes on resume; a node whose bootstrap the
         // suspend killed restarts it so later waiters still resolve.
@@ -1898,6 +1935,17 @@ impl DhtNode {
             DhtCommand::TableSize { reply_tx } => {
                 let size = self.table.lock().map(|t| t.len()).unwrap_or(0);
                 let _ = reply_tx.send(size);
+            }
+
+            DhtCommand::ToArray { limit, reply } => {
+                let nodes = self
+                    .table
+                    .lock()
+                    .map(|t| t.to_array(limit))
+                    .unwrap_or_default();
+                if reply.send(nodes).is_err() {
+                    tracing::trace!("to_array caller dropped before receiving result");
+                }
             }
 
             DhtCommand::Destroy { reply_tx } => {
@@ -2294,6 +2342,48 @@ impl DhtNode {
     }
 }
 
+// ── Startup node seeding ──────────────────────────────────────────────────────
+
+/// Insert startup seed nodes into `table`, skipping invalid addresses,
+/// unspecified hosts, self-loopback collisions, and duplicate IDs.
+fn seed_table_nodes(
+    table: &mut RoutingTable,
+    nodes: &[Ipv4Peer],
+    local_host: &str,
+    local_port: u16,
+) {
+    let own_id = *table.id();
+    for peer in nodes {
+        if peer.port == 0 {
+            continue;
+        }
+        let Ok(ip) = peer.host.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if ip.is_unspecified() {
+            continue;
+        }
+        if peer.port == local_port && (peer.host == local_host || ip.is_loopback()) {
+            continue;
+        }
+        let id = peer_id(&peer.host, peer.port);
+        if id == own_id || table.has(&id) {
+            continue;
+        }
+        table.add(Node {
+            id,
+            host: peer.host.clone(),
+            port: peer.port,
+            token: None,
+            added_tick: 0,
+            seen_tick: 0,
+            pinged_tick: 0,
+            down_hints: 0,
+        });
+    }
+    drop(table.drain_events());
+}
+
 // ── Spawn ─────────────────────────────────────────────────────────────────────
 
 /// Spawns a DHT node and returns its join handle and public handle.
@@ -2331,6 +2421,12 @@ pub async fn spawn(
         }
     }
 
+    if !config.nodes.is_empty() {
+        if let Ok(mut t) = table.lock() {
+            seed_table_nodes(&mut t, &config.nodes, &config.host, local_port);
+        }
+    }
+
     let mut config = config;
     config.bootstrap = resolve_bootstrap_nodes(&config.bootstrap).await;
 
@@ -2338,6 +2434,11 @@ pub async fn spawn(
     let (deferred_reply_tx, deferred_reply_rx) = mpsc::unbounded_channel();
 
     let firewalled = config.firewalled;
+    let random_punch_budget = Arc::new(Mutex::new(if config.defer_random_punch {
+        crate::holepuncher::RandomPunchBudget::new_deferred()
+    } else {
+        crate::holepuncher::RandomPunchBudget::default()
+    }));
 
     let node = DhtNode {
         io,
@@ -2366,6 +2467,7 @@ pub async fn spawn(
         nat: Nat::new(firewalled),
         quick_probe: QuickProbe::NotSent,
         firewall_check: None,
+        random_punch_budget: Arc::clone(&random_punch_budget),
     };
 
     let wire = node.io.wire_counters();
@@ -2374,7 +2476,7 @@ pub async fn spawn(
         cmd_tx,
         wire,
         table: Arc::clone(&table_for_handle),
-        random_punch_budget: Arc::new(Mutex::new(crate::holepuncher::RandomPunchBudget::default())),
+        random_punch_budget,
         validated_local_addresses: Arc::default(),
     };
 
@@ -2396,7 +2498,58 @@ mod tests {
         assert_eq!(cfg.max_window, 80);
         assert!(cfg.firewalled);
         assert!(cfg.bootstrap.is_empty());
+        assert!(cfg.nodes.is_empty());
+        assert!(!cfg.defer_random_punch);
         assert!(cfg.ephemeral.is_none());
+    }
+
+    #[test]
+    fn seed_table_nodes_filters_invalid_and_self_entries() {
+        let own_id = peer_id("127.0.0.1", 40000);
+        let mut table = RoutingTable::new(own_id);
+        let candidates = vec![
+            Ipv4Peer {
+                host: "not-an-ip".into(),
+                port: 49737,
+            },
+            Ipv4Peer {
+                host: "10.0.0.1".into(),
+                port: 0,
+            },
+            Ipv4Peer {
+                host: "0.0.0.0".into(),
+                port: 49737,
+            },
+            Ipv4Peer {
+                host: "127.0.0.1".into(),
+                port: 40000,
+            },
+            Ipv4Peer {
+                host: "203.0.113.10".into(),
+                port: 49737,
+            },
+            Ipv4Peer {
+                host: "203.0.113.10".into(),
+                port: 49737,
+            },
+            Ipv4Peer {
+                host: "203.0.113.11".into(),
+                port: 49738,
+            },
+        ];
+
+        seed_table_nodes(&mut table, &candidates, "127.0.0.1", 40000);
+        assert_eq!(table.len(), 2);
+        let exported = table.to_array(10);
+        assert_eq!(exported.len(), 2);
+        assert!(exported.contains(&Ipv4Peer {
+            host: "203.0.113.10".into(),
+            port: 49737,
+        }));
+        assert!(exported.contains(&Ipv4Peer {
+            host: "203.0.113.11".into(),
+            port: 49738,
+        }));
     }
 
     #[test]
@@ -2520,5 +2673,87 @@ mod tests {
         );
 
         let _ = handle.destroy().await;
+    }
+
+    #[tokio::test]
+    async fn to_array_exports_seeded_nodes_and_respects_limit() {
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let seed_a = Ipv4Peer {
+            host: "203.0.113.1".into(),
+            port: 49737,
+        };
+        let seed_b = Ipv4Peer {
+            host: "203.0.113.2".into(),
+            port: 49738,
+        };
+        let cfg = DhtConfig {
+            host: "127.0.0.1".into(),
+            bootstrap: vec![],
+            nodes: vec![seed_a.clone(), seed_b.clone()],
+            ephemeral: Some(true),
+            ..DhtConfig::default()
+        };
+        let (task, handle) = spawn(&runtime, cfg).await.expect("spawn");
+
+        let all = handle.to_array(10).await;
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&seed_a));
+        assert!(all.contains(&seed_b));
+
+        let capped = handle.to_array(1).await;
+        assert_eq!(capped.len(), 1);
+
+        handle.destroy().await.expect("destroy");
+        task.await.expect("task").expect("node");
+    }
+
+    #[tokio::test]
+    async fn defer_random_punch_defers_on_startup_and_resume() {
+        let runtime = libudx::UdxRuntime::new().expect("runtime");
+        let cfg = DhtConfig {
+            host: "127.0.0.1".into(),
+            bootstrap: vec![],
+            ephemeral: Some(true),
+            defer_random_punch: true,
+            ..DhtConfig::default()
+        };
+        let (task, handle) = spawn(&runtime, cfg).await.expect("spawn");
+
+        assert!(
+            handle
+                .random_punch_budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_in_cooldown(),
+            "defer_random_punch must start random_punch_budget in cooldown"
+        );
+
+        // Clear cooldown manually, then suspend + resume and confirm resume re-defers.
+        *handle
+            .random_punch_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = crate::holepuncher::RandomPunchBudget::default();
+        assert!(
+            !handle
+                .random_punch_budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_in_cooldown()
+        );
+
+        handle.suspend().await.expect("suspend");
+        handle.resume().await.expect("resume");
+
+        assert!(
+            handle
+                .random_punch_budget
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_in_cooldown(),
+            "resume() must re-defer random_punch_budget when defer_random_punch is enabled"
+        );
+
+        handle.destroy().await.expect("destroy");
+        task.await.expect("task").expect("node");
     }
 }

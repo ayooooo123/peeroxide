@@ -35,11 +35,38 @@ const BIRTHDAY_SOCKETS: usize = 256;
 /// hyperdht `holepuncher.js` `MAX_REOPENS`.
 const MAX_REOPENS: usize = 3;
 
+/// Cooldown period after a randomized punch finishes (or after startup/resume
+/// deferral) before another randomized punch may start.
+pub(crate) const RANDOM_PUNCH_COOLDOWN: Duration = Duration::from_secs(20);
+
 /// hyperdht allows one randomized punch and waits 20 s after it finishes.
 #[derive(Default)]
 pub(crate) struct RandomPunchBudget {
     active: bool,
     last_finished: Option<tokio::time::Instant>,
+}
+
+impl RandomPunchBudget {
+    /// Create a budget that starts in cooldown, deferring randomized punches
+    /// for [`RANDOM_PUNCH_COOLDOWN`] after node startup.
+    pub fn new_deferred() -> Self {
+        Self {
+            active: false,
+            last_finished: Some(tokio::time::Instant::now()),
+        }
+    }
+
+    /// Start a cooldown window from now, deferring randomized punches for
+    /// [`RANDOM_PUNCH_COOLDOWN`] (used on startup and after suspend/resume).
+    pub fn defer_now(&mut self) {
+        self.last_finished = Some(tokio::time::Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_in_cooldown(&self) -> bool {
+        self.last_finished
+            .is_some_and(|at| at.elapsed() < RANDOM_PUNCH_COOLDOWN)
+    }
 }
 
 struct RandomPunch {
@@ -53,7 +80,7 @@ impl RandomPunch {
         if state.active
             || state
                 .last_finished
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(20))
+                .is_some_and(|at| at.elapsed() < RANDOM_PUNCH_COOLDOWN)
         {
             return None;
         }
@@ -126,8 +153,10 @@ pub struct Holepuncher {
     /// Invoked on every extra socket acquired during birthday-attack punching
     /// before any probe leaves it (so passive servers can arm their UDX stream
     /// firewall hook on all 256 sockets, matching Node's per-UDX-instance hook).
-    on_socket: Option<Arc<dyn Fn(&UdxSocket) + Send + Sync>>,
+    on_socket: Option<OnSocketCallback>,
 }
+
+type OnSocketCallback = Arc<dyn Fn(&UdxSocket) + Send + Sync>;
 
 /// Probe loop selected by [`Holepuncher::start_punch`] to run after
 /// any initial birthday sockets are opened.
@@ -948,6 +977,48 @@ mod tests {
         let budget = Arc::new(Mutex::new(RandomPunchBudget::default()));
         drop(RandomPunch::reserve(&budget).unwrap());
         assert!(RandomPunch::reserve(&budget).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn random_punch_budget_new_deferred_blocks_until_cooldown() {
+        let budget = Arc::new(Mutex::new(RandomPunchBudget::new_deferred()));
+        assert!(
+            RandomPunch::reserve(&budget).is_none(),
+            "deferred budget must block immediate random punch"
+        );
+        tokio::time::advance(Duration::from_millis(19_999)).await;
+        assert!(
+            RandomPunch::reserve(&budget).is_none(),
+            "deferred budget must still block 1 ms before cooldown expires"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            RandomPunch::reserve(&budget).is_some(),
+            "deferred budget must allow random punch once cooldown elapses"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn random_punch_budget_defer_now_blocks_and_allows_after_cooldown() {
+        let budget = Arc::new(Mutex::new(RandomPunchBudget::default()));
+        budget
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .defer_now();
+        assert!(
+            RandomPunch::reserve(&budget).is_none(),
+            "defer_now must block immediate random punch"
+        );
+        tokio::time::advance(Duration::from_millis(19_999)).await;
+        assert!(
+            RandomPunch::reserve(&budget).is_none(),
+            "defer_now must still block before 20 s cooldown elapses"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            RandomPunch::reserve(&budget).is_some(),
+            "defer_now must allow random punch after 20 s cooldown"
+        );
     }
 
     #[tokio::test(start_paused = true)]

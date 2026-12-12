@@ -1,5 +1,8 @@
+use std::collections::HashSet;
+
 use rand::Rng;
 
+use crate::messages::Ipv4Peer;
 use crate::peer::NodeId;
 
 /// K parameter — max nodes per bucket
@@ -296,6 +299,45 @@ impl RoutingTable {
         all.sort_by_key(|n| std::cmp::Reverse(n.seen_tick));
         let skip = if all.len() >= 8 { 5 } else { 0 };
         all.into_iter().skip(skip).take(limit).collect()
+    }
+
+    /// Export up to `limit` known nodes from the routing table as [`Ipv4Peer`]
+    /// entries, preferring the most recently seen nodes and deduplicating by
+    /// `(host, port)`.
+    pub fn to_array(&self, limit: usize) -> Vec<Ipv4Peer> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut all: Vec<&Node> = self
+            .buckets
+            .iter()
+            .filter_map(|b| b.as_ref())
+            .flat_map(|b| b.nodes.iter())
+            .collect();
+        all.sort_by(|a, b| {
+            b.seen_tick
+                .cmp(&a.seen_tick)
+                .then_with(|| b.added_tick.cmp(&a.added_tick))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut seen: HashSet<(&str, u16)> = HashSet::with_capacity(limit.min(all.len()));
+        let mut out = Vec::with_capacity(limit.min(all.len()));
+        for node in all {
+            if node.host.is_empty() || node.port == 0 {
+                continue;
+            }
+            if seen.insert((node.host.as_str(), node.port)) {
+                out.push(Ipv4Peer {
+                    host: node.host.clone(),
+                    port: node.port,
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Drain and return all pending events.
@@ -671,5 +713,93 @@ mod tests {
         assert!(!rt.has(&node_id_for_bucket(3)));
         assert!(!rt.has(&node_id_for_bucket(5)));
         assert!(rt.has(&node_id_for_bucket(0)));
+    }
+
+    #[test]
+    fn to_array_empty_and_zero_limit() {
+        let local: NodeId = [0u8; 32];
+        let mut rt = RoutingTable::new(local);
+        assert!(rt.to_array(10).is_empty());
+        assert!(rt.to_array(0).is_empty());
+
+        let mut n = make_node(node_id_for_bucket(0));
+        n.host = "10.0.0.1".into();
+        n.port = 49737;
+        n.seen_tick = 5;
+        rt.add(n);
+        assert!(rt.to_array(0).is_empty());
+    }
+
+    #[test]
+    fn to_array_orders_freshest_first_and_caps_at_limit() {
+        let local: NodeId = [0u8; 32];
+        let mut rt = RoutingTable::new(local);
+
+        for (i, tick) in [10u64, 50, 20, 40, 30].iter().enumerate() {
+            let mut n = make_node(node_id_for_bucket(i));
+            n.host = format!("10.0.0.{}", i + 1);
+            n.port = 5000 + i as u16;
+            n.seen_tick = *tick;
+            rt.add(n);
+        }
+
+        let top3 = rt.to_array(3);
+        assert_eq!(top3.len(), 3);
+        assert_eq!(
+            top3,
+            vec![
+                Ipv4Peer {
+                    host: "10.0.0.2".into(),
+                    port: 5001,
+                },
+                Ipv4Peer {
+                    host: "10.0.0.4".into(),
+                    port: 5003,
+                },
+                Ipv4Peer {
+                    host: "10.0.0.5".into(),
+                    port: 5004,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn to_array_deduplicates_by_host_and_port() {
+        let local: NodeId = [0u8; 32];
+        let mut rt = RoutingTable::new(local);
+
+        let mut n1 = make_node(node_id_for_bucket(0));
+        n1.host = "203.0.113.1".into();
+        n1.port = 49737;
+        n1.seen_tick = 100;
+        rt.add(n1);
+
+        let mut n2 = make_node(node_id_for_bucket(1));
+        n2.host = "203.0.113.1".into();
+        n2.port = 49737;
+        n2.seen_tick = 50;
+        rt.add(n2);
+
+        let mut n3 = make_node(node_id_for_bucket(2));
+        n3.host = "203.0.113.2".into();
+        n3.port = 49737;
+        n3.seen_tick = 75;
+        rt.add(n3);
+
+        let exported = rt.to_array(10);
+        assert_eq!(
+            exported,
+            vec![
+                Ipv4Peer {
+                    host: "203.0.113.1".into(),
+                    port: 49737,
+                },
+                Ipv4Peer {
+                    host: "203.0.113.2".into(),
+                    port: 49737,
+                },
+            ]
+        );
     }
 }
