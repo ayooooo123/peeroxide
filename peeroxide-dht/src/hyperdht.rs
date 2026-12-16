@@ -39,7 +39,9 @@ use crate::persistent::{
 use crate::protomux::Mux;
 use crate::query::QueryReply;
 use crate::router::{ForwardEntry, HandshakeAction, HolepunchAction, Router};
-use crate::rpc::{DhtConfig, DhtError, DhtHandle, UserQueryParams, UserRequestParams};
+use crate::rpc::{
+    DhtConfig, DhtError, DhtHandle, ResponseData, UserQueryParams, UserRequestParams,
+};
 use crate::secret_stream::{SecretStream, SecretStreamError};
 use crate::secure_payload::SecurePayload;
 use crate::socket_pool::SocketPool;
@@ -995,6 +997,20 @@ impl HyperDhtHandle {
         key_pair: &KeyPair,
         relay_addresses: &[Ipv4Peer],
     ) -> Result<AnnounceResult, HyperDhtError> {
+        Ok(self
+            .announce_to_relays(target, key_pair, relay_addresses)
+            .await?
+            .0)
+    }
+
+    /// [`Self::announce`], also returning the relays: the nodes (up to 3)
+    /// whose ANNOUNCE commit succeeded.
+    async fn announce_to_relays(
+        &self,
+        target: [u8; 32],
+        key_pair: &KeyPair,
+        relay_addresses: &[Ipv4Peer],
+    ) -> Result<(AnnounceResult, Vec<RelayInfo>), HyperDhtError> {
         // dht-rpc runs our commit callback instead of re-sending the
         // LOOKUP, so the query itself does not commit.
         let replies = self
@@ -1096,11 +1112,11 @@ impl HyperDhtHandle {
         // See peer_discovery::do_refresh for the parallel-join order.
         if target == hash(&key_pair.public_key) {
             if let Ok(mut guard) = self.current_relays.lock() {
-                *guard = accepted_relays;
+                guard.clone_from(&accepted_relays);
             }
         }
 
-        Ok(AnnounceResult { closest_nodes })
+        Ok((AnnounceResult { closest_nodes }, accepted_relays))
     }
 
     // ── FIND_PEER ─────────────────────────────────────────────────────────────
@@ -1177,30 +1193,7 @@ impl HyperDhtHandle {
                 Some(id) => *id,
                 None => continue,
             };
-
-            let peer = HyperPeer {
-                public_key: key_pair.public_key,
-                relay_addresses: vec![],
-            };
-            let peer_encoded = encode_hyper_peer_to_bytes(&peer)?;
-            let signable = ann_signable(
-                &target,
-                &token,
-                &node_id,
-                &peer_encoded,
-                &[],
-                &NS_UNANNOUNCE,
-            );
-            let signature = sign_detached(&signable, &key_pair.secret_key);
-
-            let ann = AnnounceMessage {
-                peer: Some(peer),
-                refresh: None,
-                signature: Some(signature),
-                bump: 0,
-                lookup: false,
-            };
-            let ann_bytes = encode_announce_to_bytes(&ann)?;
+            let ann_bytes = signed_unannounce(&target, &token, &node_id, key_pair)?;
 
             let _ = self
                 .dht
@@ -1220,6 +1213,70 @@ impl HyperDhtHandle {
         }
 
         Ok(())
+    }
+
+    /// Remove our record from `relays`, the nodes that took our last
+    /// announce, without a query: Node `Announcer._unannounceCurrent`. Each
+    /// relay is asked for a fresh token first, and one that holds no record
+    /// of ours is left alone. With `force`, no request is retried: Node
+    /// `suspend` does not wait on unresponsive relays.
+    async fn unannounce_at(
+        &self,
+        target: [u8; 32],
+        key_pair: &KeyPair,
+        relays: Vec<Ipv4Peer>,
+        force: bool,
+    ) {
+        let retries = force.then_some(0);
+        let mut set = tokio::task::JoinSet::new();
+        for relay in relays {
+            let dht = self.dht.clone();
+            let key_pair = key_pair.clone();
+            set.spawn(async move {
+                let found = dht
+                    .request(
+                        UserRequestParams {
+                            token: None,
+                            command: FIND_PEER,
+                            target: Some(target),
+                            value: None,
+                            timeout_ms: None,
+                            retries,
+                        },
+                        &relay.host,
+                        relay.port,
+                    )
+                    .await;
+                let Ok(ResponseData {
+                    token: Some(token),
+                    id: Some(node_id),
+                    value: Some(_),
+                    ..
+                }) = found
+                else {
+                    return;
+                };
+                let value = match signed_unannounce(&target, &token, &node_id, &key_pair) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::debug!(%error, "unannounce not encoded");
+                        return;
+                    }
+                };
+                let params = UserRequestParams {
+                    token: Some(token),
+                    command: UNANNOUNCE,
+                    target: Some(target),
+                    value: Some(value),
+                    timeout_ms: None,
+                    retries,
+                };
+                if let Err(error) = dht.request(params, &relay.host, relay.port).await {
+                    tracing::debug!(%error, host = %relay.host, port = relay.port, "unannounce failed");
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
     }
 
     // ── IMMUTABLE_PUT ────────────────────────────────────────────────────────
@@ -3270,6 +3327,9 @@ pub struct HyperDhtServer {
     address: Option<ServerAddress>,
     task: Option<JoinHandle<()>>,
     announce_task: Option<JoinHandle<()>>,
+    /// The nodes that took the last announce (Node `Announcer`'s current
+    /// `_serverRelays`), where [`Self::close`] unannounces.
+    relays: Arc<Mutex<Vec<Ipv4Peer>>>,
     suspended: bool,
     route_sender: Option<mpsc::UnboundedSender<ServerEvent>>,
 }
@@ -3312,6 +3372,7 @@ impl HyperDhtServer {
             address: None,
             task: Some(task),
             announce_task: None,
+            relays: Arc::default(),
             suspended: false,
             route_sender: None,
         }
@@ -3429,7 +3490,8 @@ impl HyperDhtServer {
             .send(ServerCommand::Suspend(reply))
             .map_err(|_| HyperDhtError::ServerClosed)?;
         reply_rx.await.map_err(|_| HyperDhtError::ServerClosed)?;
-        self.stop_announcing().await;
+        // Node `suspend`: best effort, no wait on unresponsive relays.
+        self.stop_announcing(true).await;
         Ok(())
     }
 
@@ -3464,7 +3526,7 @@ impl HyperDhtServer {
     ///
     /// Idempotent — closing an already-closed server is a no-op.
     pub async fn close(&mut self) {
-        self.stop_announcing().await;
+        self.stop_announcing(false).await;
         self.stop_routing();
 
         if let Some(task) = self.task.take() {
@@ -3484,10 +3546,19 @@ impl HyperDhtServer {
             return;
         };
         let dht = self.dht.clone();
-        let announce = move |dht: HyperDhtHandle, key_pair: KeyPair| async move {
-            dht.announce(target, &key_pair, &[])
-                .await
-                .map_or(true, |result| result.closest_nodes.is_empty())
+        let relays = Arc::clone(&self.relays);
+        let announce = move |dht: HyperDhtHandle, key_pair: KeyPair| {
+            let relays = Arc::clone(&relays);
+            async move {
+                match dht.announce_to_relays(target, &key_pair, &[]).await {
+                    Ok((result, accepted)) => {
+                        *relays.lock().unwrap_or_else(|e| e.into_inner()) =
+                            accepted.into_iter().map(|r| r.relay_address).collect();
+                        result.closest_nodes.is_empty()
+                    }
+                    Err(_) => true,
+                }
+            }
         };
         let first = if wait_first {
             Some(announce(dht.clone(), key_pair.clone()).await)
@@ -3513,12 +3584,19 @@ impl HyperDhtServer {
         }));
     }
 
-    async fn stop_announcing(&mut self) {
+    /// Node `Announcer.stop()`: end the announce cycle, then unannounce at
+    /// the relays of the last announce, without a query. A query here would
+    /// wait on the bootstrap nodes whenever the routing table is short.
+    async fn stop_announcing(&mut self, force: bool) {
         if let Some(task) = self.announce_task.take() {
             task.abort();
             let _ = task.await;
+            let relays =
+                std::mem::take(&mut *self.relays.lock().unwrap_or_else(|e| e.into_inner()));
             if let (Some(target), Some(key_pair)) = (self.target, &self.key_pair) {
-                let _ = self.dht.unannounce(target, key_pair).await;
+                self.dht
+                    .unannounce_at(target, key_pair, relays, force)
+                    .await;
             }
         }
     }
@@ -5393,6 +5471,30 @@ fn handle_peer_holepunch(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// A signed UNANNOUNCE value for `target` at the node `node_id`.
+fn signed_unannounce(
+    target: &[u8; 32],
+    token: &[u8; 32],
+    node_id: &[u8; 32],
+    key_pair: &KeyPair,
+) -> Result<Vec<u8>, HyperDhtError> {
+    let peer = HyperPeer {
+        public_key: key_pair.public_key,
+        relay_addresses: vec![],
+    };
+    let peer_encoded = encode_hyper_peer_to_bytes(&peer)?;
+    let signable = ann_signable(target, token, node_id, &peer_encoded, &[], &NS_UNANNOUNCE);
+    let signature = sign_detached(&signable, &key_pair.secret_key);
+    let ann = AnnounceMessage {
+        peer: Some(peer),
+        refresh: None,
+        signature: Some(signature),
+        bump: 0,
+        lookup: false,
+    };
+    Ok(encode_announce_to_bytes(&ann)?)
+}
 
 /// dht-rpc `_endAfterCommit`: send every commit at once and return each
 /// result in input order. The caller treats a reply whose error code is
