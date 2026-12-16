@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use tokio::time::Instant;
 
 use crate::io::RequestParams;
 use crate::messages::{Command, Ipv4Peer};
@@ -24,11 +23,6 @@ use crate::routing_table::{K, RoutingTable};
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const DOWN_HINT_CMD: u64 = Command::DownHint as u64;
-
-/// The oldest reply a released held query keeps. A node's token lasts one
-/// to two secret rotations (7.5-15 s, `Io::drain`); a reply kept longer
-/// would make its commit be refused.
-const REPLY_MAX_AGE: Duration = Duration::from_secs(5);
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -160,11 +154,9 @@ pub(crate) struct Query {
     result_tx: Option<oneshot::Sender<QueryResult>>,
     table: Arc<Mutex<RoutingTable>>,
     own_id: NodeId,
-    /// While set, the query does not finish when it runs out of nodes to
-    /// ask: more are coming (bootstrap hostnames being resolved).
+    /// While set, the query asks no node: more are coming (bootstrap
+    /// hostnames being resolved).
     held: bool,
-    /// When each node in `closest_replies` answered, by `host:port`.
-    reply_at: HashMap<String, Instant>,
 }
 
 impl Query {
@@ -210,7 +202,6 @@ impl Query {
             table,
             own_id,
             held: false,
-            reply_at: HashMap::new(),
         }
     }
 
@@ -248,66 +239,23 @@ impl Query {
         self.pending.len() < self.k
     }
 
-    /// Keep the query from finishing until [`Query::resume`] releases it.
+    /// Keep the query from asking any node until [`Query::resume`] releases
+    /// it, as Node's `Query._open` awaits every bootstrap node before the
+    /// query reads: the first found may hold no peers, and a reply from
+    /// before the wait would hold a token expired by the commit.
     pub(crate) fn hold(&mut self) {
         self.held = true;
     }
 
-    /// Give a running query more nodes to ask and, if `release`, let it
-    /// finish once it has asked them, after taking in the routing table's
-    /// nodes again.
+    /// Give a held query more nodes to ask and, if `release`, start asking
+    /// them with the routing table's nodes.
     pub(crate) fn resume(&mut self, nodes: &[(String, u16)], release: bool) -> Vec<QueryRequest> {
-        // With no answer from a node with a valid id yet, a node given again
-        // that was down, or answered without one, is asked again: it has
-        // since turned up, as when it joins the routing table.
-        if self.closest_replies.is_empty() {
-            for (host, port) in nodes {
-                let addr = format!("{host}:{port}");
-                if matches!(
-                    self.seen.get(&addr),
-                    Some(SeenState::Done | SeenState::Down)
-                ) {
-                    self.seen.remove(&addr);
-                }
-            }
-        }
         if release {
             self.held = false;
-            self.ask_stale_replies_again();
             self.add_from_table();
         }
         self.add_nodes(nodes);
         self.read_more()
-    }
-
-    /// Move every closest reply older than [`REPLY_MAX_AGE`] back to the
-    /// nodes to ask, so that the query ends on fresh tokens however long it
-    /// was held: Node's query asks no node before the bootstrap hostnames
-    /// are resolved, so its tokens never age in that wait.
-    fn ask_stale_replies_again(&mut self) {
-        let now = Instant::now();
-        let replies = std::mem::take(&mut self.closest_replies);
-        for reply in replies {
-            let addr = format!("{}:{}", reply.from.host, reply.from.port);
-            let fresh = matches!(
-                self.reply_at.get(&addr),
-                Some(at) if now.duration_since(*at) < REPLY_MAX_AGE
-            );
-            match reply.from_id {
-                Some(id) if !fresh => {
-                    self.seen.remove(&addr);
-                    self.add_pending_impl(
-                        QueryNode {
-                            id,
-                            host: reply.from.host,
-                            port: reply.from.port,
-                        },
-                        None,
-                    );
-                }
-                _ => self.closest_replies.push(reply),
-            }
-        }
     }
 
     /// Add explicit nodes (e.g., bootstrap or user-supplied nodes) to pending.
@@ -368,10 +316,6 @@ impl Query {
                         rtt: data.rtt,
                         to: data.to,
                     };
-                    self.reply_at.insert(
-                        format!("{}:{}", reply.from.host, reply.from.port),
-                        Instant::now(),
-                    );
                     self.push_closest(reply);
                 }
             }
@@ -460,7 +404,7 @@ impl Query {
 
     /// Core "read more" driver — mirrors JS `_readMore()`.
     fn read_more(&mut self) -> Vec<QueryRequest> {
-        if self.finished || self.committing {
+        if self.finished || self.committing || self.held {
             return vec![];
         }
 
@@ -517,14 +461,6 @@ impl Query {
                     requests.extend(self.read_more());
                     return requests;
                 }
-            }
-            // Held, it waits for the nodes still being resolved, even after
-            // a node answered: that answer may hold no peers, and the query
-            // would end before asking the node that has them, as Node's
-            // `Query._open` awaits every bootstrap node before it starts.
-            // Replies that aged in the wait are asked again on release.
-            if self.held {
-                return requests;
             }
             let flush_reqs = self.flush();
             requests.extend(flush_reqs);
@@ -1027,20 +963,20 @@ mod tests {
         let (mut q, _rx) = make_query([0u8; 32]);
         q.hold();
         q.add_nodes(&[("127.0.0.1".into(), 7001)]);
-        assert_eq!(q.poll_requests().len(), 1);
-
-        // A valid answer, without peers or closer nodes, while a bootstrap
-        // hostname is still being resolved.
-        q.on_response(IoResponseData {
-            from: peer(7001),
-            from_id: Some(peer_id("127.0.0.1", 7001)),
-            token: None,
-            closer_nodes: vec![],
-            error: 0,
-            value: None,
-            rtt: Duration::ZERO,
-            to: peer(7000),
-        });
+        // A node asked early may answer, without peers or closer nodes,
+        // while a bootstrap hostname is still being resolved.
+        if !q.poll_requests().is_empty() {
+            q.on_response(IoResponseData {
+                from: peer(7001),
+                from_id: Some(peer_id("127.0.0.1", 7001)),
+                token: None,
+                closer_nodes: vec![],
+                error: 0,
+                value: None,
+                rtt: Duration::ZERO,
+                to: peer(7000),
+            });
+        }
         assert!(!q.is_finished(), "the held query ended before DNS finished");
 
         // The hostname resolves to the node that holds the peers.
@@ -1054,7 +990,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_held_query_asks_again_a_node_whose_token_aged() {
+    async fn a_held_query_ends_on_tokens_from_after_the_dns_wait() {
         let peer = |port| Ipv4Peer {
             host: "127.0.0.1".into(),
             port,
@@ -1075,30 +1011,31 @@ mod tests {
         };
         let (mut q, _rx) = make_query([0u8; 32]);
         q.hold();
-        q.add_nodes(&[("127.0.0.1".into(), 7001), ("127.0.0.1".into(), 7002)]);
-        assert_eq!(q.poll_requests().len(), 2);
-        q.on_response(reply(7001, [1; 32]));
+        q.add_nodes(&[("127.0.0.1".into(), 7001)]);
+        if asked(&q.poll_requests(), 7001) {
+            q.on_response(reply(7001, [1; 32]));
+        }
 
-        // Bootstrap DNS takes longer than a token lasts; 7002 answers late.
-        tokio::time::advance(Duration::from_secs(20)).await;
-        q.on_response(reply(7002, [2; 32]));
-        let reqs = q.resume(&[], true);
-        assert!(
-            asked(&reqs, 7001),
-            "the stale reply was not asked again: {reqs:?}"
-        );
-        assert!(!asked(&reqs, 7002), "a fresh reply was asked again");
-        assert!(!q.is_finished(), "the query ended on a stale token");
+        // Bootstrap DNS resolves 4.5 s later, to a node that stays silent
+        // for the 4 s of its request's tries.
+        tokio::time::advance(Duration::from_millis(4500)).await;
+        let reqs = q.resume(&[("127.0.0.1".into(), 7002)], true);
+        assert!(asked(&reqs, 7002), "the resolved node was not asked");
+        if asked(&reqs, 7001) {
+            q.on_response(reply(7001, [2; 32]));
+        }
+        tokio::time::advance(Duration::from_secs(4)).await;
+        q.on_timeout(&peer(7002));
 
-        q.on_response(reply(7001, [3; 32]));
+        // The commit follows at once: a token from before the DNS wait
+        // would be 8.5 s old, past the 7.5 s a token may last.
         assert!(q.is_finished());
         let tokens: Vec<_> = q.closest_replies.iter().map(|r| r.token).collect();
-        assert!(
-            tokens.contains(&Some([3; 32])),
-            "the fresh token is missing"
+        assert_eq!(
+            tokens,
+            [Some([2; 32])],
+            "the query ended on a token from before the DNS wait"
         );
-        assert!(tokens.contains(&Some([2; 32])), "the late reply is missing");
-        assert!(!tokens.contains(&Some([1; 32])), "the stale token was kept");
     }
 
     #[test]

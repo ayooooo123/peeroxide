@@ -1021,10 +1021,10 @@ impl DhtNode {
     /// when no node was reachable at start, would never fill it again.
     ///
     /// A query that may `wait` for the bootstrap hostnames being resolved
-    /// does, if it needs them, as Node's awaits them: it asks the nodes it
-    /// has at once, the bootstrap nodes as each resolves, and finishes only
-    /// once every hostname has resolved or failed. The node's own refreshes
-    /// do not wait: each hostname that resolves starts one.
+    /// does, if it needs them, as Node's awaits them before it reads: it
+    /// asks no node until every hostname has resolved or failed, so that no
+    /// token it commits with aged in that wait. The node's own refreshes do
+    /// not wait: each hostname that resolves starts one.
     fn launch_query(&mut self, query_id: u64, mut q: Query, wait: bool) {
         q.add_from_table();
         if q.has_few_pending() {
@@ -1107,7 +1107,7 @@ impl DhtNode {
                 self.config.bootstrap.push(addr);
             }
         }
-        // The held queries ask a new node at once, and finish once every
+        // The held queries take each new node, and start asking once every
         // hostname is resolved or failed, as Node's `Query._open` awaits
         // them all: the first found may be down. They are released before
         // the refresh below, which may start resolving again.
@@ -2316,10 +2316,6 @@ impl DhtNode {
 
         if !added {
             self.handle_bucket_full(new_node);
-        } else if !self.held_queries.is_empty() {
-            // A query held for the bootstrap hostnames can ask a node that
-            // turned up meanwhile, rather than wait for them.
-            self.resume_held_queries(&[(new_node.host, new_node.port)], false);
         }
     }
 
