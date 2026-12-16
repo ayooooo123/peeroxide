@@ -2,12 +2,14 @@
 
 //! Shutdown and writes on a stream still waiting on its firewall hook
 //! (upstream fba2f97, #41): the END goes out after the writes once the hook
-//! commits a peer, never a silent Ok with no END.
+//! commits a peer. Shutdown is Ok only once the END is ACKed, never a silent
+//! Ok with no END.
 
 mod common;
 
 use common::{create_bound_socket, create_runtime, with_timeout};
 use libudx::{UdxRuntime, UdxSocket, UdxStream};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -88,10 +90,10 @@ async fn write_and_shutdown_while_the_hook_runs_are_delivered() {
         stream
             .set_firewall_hook(&socket, DIALER, move |_, _, _| {
                 if let Some(tx) = called_tx.take() {
-                    let _ = tx.send(());
+                    tx.send(()).expect("the test waits for the hook call");
                 }
-                let _ = answer_rx.recv();
-                true
+                // The test is gone without answering: turn the packet away.
+                answer_rx.recv().is_ok()
             })
             .expect("set_firewall_hook");
         let mut listener = stream.into_async_stream();
@@ -112,6 +114,51 @@ async fn write_and_shutdown_while_the_hook_runs_are_delivered() {
             .expect("the END arrives")
             .expect("reader task");
         assert_eq!(received, b"hello");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn shutdown_of_a_stream_never_connected_fails() {
+    with_timeout(Duration::from_secs(10), async {
+        let rt = create_runtime();
+        let stream = rt.create_stream(LISTENER).await.expect("stream");
+        let mut stream = stream.into_async_stream();
+        let result = stream.shutdown().await;
+        assert_eq!(
+            result.as_ref().map_err(std::io::Error::kind),
+            Err(ErrorKind::NotConnected),
+            "shutdown of a stream with no peer and no hook returned {result:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abort_while_waiting_for_the_hook_fails_shutdown() {
+    with_timeout(Duration::from_secs(10), async {
+        let rt = create_runtime();
+        let (socket, _addr) = create_bound_socket(&rt).await;
+        let stream = rt.create_stream(LISTENER).await.expect("listener");
+        stream
+            .set_firewall_hook(&socket, DIALER, |_, _, _| true)
+            .expect("set_firewall_hook");
+        let mut listener = stream.into_async_stream();
+        let abort = listener.abort_handle();
+        listener
+            .write_all(b"hello")
+            .await
+            .expect("write before the hook fires");
+
+        let shutdown = tokio::spawn(async move { listener.shutdown().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        abort.abort();
+        let result = shutdown.await.expect("shutdown task");
+        assert_eq!(
+            result.as_ref().map_err(std::io::Error::kind),
+            Err(ErrorKind::ConnectionAborted),
+            "shutdown after an abort dropped the END returned {result:?}"
+        );
     })
     .await;
 }

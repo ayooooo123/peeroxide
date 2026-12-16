@@ -1156,6 +1156,11 @@ impl StreamInner {
         self.notify_tx.is_some()
     }
 
+    /// True once the stream closed, aborted or failed.
+    pub(crate) fn is_terminated(&self) -> bool {
+        self.terminated
+    }
+
     /// True once nothing is queued and everything sent has been ACKed.
     pub(crate) fn all_acked(&self) -> bool {
         self.write_queue.is_empty() && self.outgoing.is_empty()

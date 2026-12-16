@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::receive_window::{ReadMeter, ReceiveWindow};
 use super::stream::{StreamEvent, StreamInner};
+use crate::error::{Result as UdxResult, UdxError};
 
 /// Terminal stream event deferred until bytes already copied into the caller's
 /// buffer have been returned.
@@ -45,6 +46,9 @@ pub struct UdxAsyncStream {
     pending_terminal: Option<TerminalEvent>,
     processor: Option<tokio::task::JoinHandle<()>>,
     fin_queued: bool,
+    /// Resolves once the peer ACKed our END, or fails if the stream closed
+    /// first.
+    end_acked: Option<oneshot::Receiver<UdxResult<()>>>,
     close_rx: Option<oneshot::Receiver<()>>,
 }
 
@@ -72,6 +76,7 @@ impl UdxAsyncStream {
             pending_terminal: None,
             processor,
             fin_queued: false,
+            end_acked: None,
             close_rx,
         }
     }
@@ -255,25 +260,50 @@ impl AsyncWrite for UdxAsyncStream {
         poll_all_acked(&mut self.lock(), cx)
     }
 
+    /// Ok only once the peer ACKed our END. A stream that was never
+    /// connected fails with `NotConnected`; one that closed before the END
+    /// was ACKed (abort, peer DESTROY, timeout) fails with its error or
+    /// `ConnectionAborted`.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut inner = this.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.is_alive() {
-            return Poll::Ready(Ok(()));
-        }
         if !this.fin_queued {
+            let mut inner = this.inner.lock().unwrap_or_else(|e| e.into_inner());
             // A hooked stream not yet connected queues the END to go out
-            // once the hook commits a peer; any other refusal is an error,
-            // never a silent Ok without END.
-            if let Err(e) = inner.queue_end(None) {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    e.to_string(),
-                )));
+            // once the hook commits a peer.
+            let (tx, rx) = oneshot::channel();
+            if let Err(e) = inner.queue_end(Some(tx)) {
+                let kind = if inner.is_terminated() {
+                    io::ErrorKind::ConnectionAborted
+                } else {
+                    io::ErrorKind::NotConnected
+                };
+                return Poll::Ready(Err(io::Error::new(kind, e.to_string())));
             }
             this.fin_queued = true;
+            this.end_acked = Some(rx);
         }
-        poll_all_acked(&mut inner, cx)
+        // Already ACKed by an earlier call.
+        let Some(end_acked) = this.end_acked.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = match Pin::new(end_acked).poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(Ok(()))) => Ok(()),
+            Poll::Ready(Ok(Err(UdxError::Io(e)))) => Err(e),
+            Poll::Ready(Ok(Err(e))) => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                e.to_string(),
+            )),
+            // `terminate` dropped the queued END.
+            Poll::Ready(Err(_)) => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "UDX stream closed before the END was ACKed",
+            )),
+        };
+        this.end_acked = None;
+        // A failed shutdown stays failed: a retry finds the stream closed.
+        this.fin_queued = result.is_ok();
+        Poll::Ready(result)
     }
 }
 
