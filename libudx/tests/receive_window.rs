@@ -137,18 +137,21 @@ async fn reader_that_stops_stops_the_sender(make_reader: fn(UdxStream) -> Reader
 async fn stalled_sender_and_resume(reader: &mut Reader, proxy: &UdpProxy) -> Vec<u8> {
     tokio::time::sleep(PAUSE).await;
 
-    let stalled = proxy.forwarded_a_to_b();
+    // A packet that the receiver's socket or queue dropped is sent again, and
+    // its copy says nothing about the window: count each seq once.
+    let stalled = proxy.first_sends_a_to_b();
+    let forwarded = proxy.forwarded_a_to_b();
     assert!(
         stalled >= WINDOW / 2,
         "the transfer did not start: {stalled} bytes forwarded"
     );
     assert!(
         stalled <= WINDOW + WINDOW / 2,
-        "the sender did not stop for the closed window: {stalled} bytes forwarded"
+        "the sender did not stop for the closed window: {stalled} bytes of new data forwarded ({forwarded} with resends)"
     );
 
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let grown = proxy.forwarded_a_to_b() - stalled;
+    let grown = proxy.forwarded_a_to_b() - forwarded;
     assert!(
         grown <= 65_536,
         "the sender still sends data into the closed window; only small probes are right: {grown} bytes"
