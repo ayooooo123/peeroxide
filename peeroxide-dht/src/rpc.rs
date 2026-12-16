@@ -1089,7 +1089,9 @@ impl DhtNode {
             let tx = self.bootstrap_resolved_tx.clone();
             tokio::spawn(async move {
                 let addr = resolve_bootstrap_node(&raw, false).await;
-                let _ = tx.send((raw, addr));
+                if tx.send((raw, addr)).is_err() {
+                    tracing::debug!("bootstrap node resolved after the DHT node closed");
+                }
             });
         }
     }

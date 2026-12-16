@@ -474,9 +474,14 @@ impl Query {
                     return requests;
                 }
             }
-            // Held, it waits for more nodes to ask, unless a node answered
-            // already: its token would not last a long wait.
-            if self.held && self.closest_replies.is_empty() {
+            // Held, it waits for the nodes still being resolved, even after
+            // a node answered: that answer may hold no peers, and the query
+            // would end before asking the node that has them, as Node's
+            // `Query._open` awaits every bootstrap node before it starts.
+            // shortcut: a commit sent after a wait longer than one secret
+            // rotation (7.5-15 s) carries a stale token and that node refuses
+            // it; re-ask the early replies on release if DNS runs that slow.
+            if self.held {
                 return requests;
             }
             let flush_reqs = self.flush();
@@ -970,6 +975,41 @@ mod tests {
     }
 
     // ── add_from_table ────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_held_query_waits_for_release_after_an_empty_reply() {
+        let peer = |port| Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let (mut q, _rx) = make_query([0u8; 32]);
+        q.hold();
+        q.add_nodes(&[("127.0.0.1".into(), 7001)]);
+        assert_eq!(q.poll_requests().len(), 1);
+
+        // A valid answer, without peers or closer nodes, while a bootstrap
+        // hostname is still being resolved.
+        q.on_response(IoResponseData {
+            from: peer(7001),
+            from_id: Some(peer_id("127.0.0.1", 7001)),
+            token: None,
+            closer_nodes: vec![],
+            error: 0,
+            value: None,
+            rtt: Duration::ZERO,
+            to: peer(7000),
+        });
+        assert!(!q.is_finished(), "the held query ended before DNS finished");
+
+        // The hostname resolves to the node that holds the peers.
+        let reqs = q.resume(&[("127.0.0.1".into(), 7002)], true);
+        assert!(
+            reqs.iter()
+                .any(|r| matches!(r, QueryRequest::Query(p) if p.to.port == 7002)),
+            "the resolved node was not asked: {reqs:?}"
+        );
+        assert!(!q.is_finished());
+    }
 
     #[test]
     fn test_add_from_table_populates_pending() {
