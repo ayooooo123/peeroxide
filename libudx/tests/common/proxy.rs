@@ -59,6 +59,7 @@ pub struct UdpProxy {
     pub addr_for_b: SocketAddr,
     forwarded_a_to_b: Arc<AtomicU64>,
     forwarded_b_to_a: Arc<AtomicU64>,
+    first_sends_a_to_b: Arc<AtomicU64>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -79,6 +80,7 @@ impl UdpProxy {
 
         let forwarded_a_to_b = Arc::new(AtomicU64::new(0));
         let forwarded_b_to_a = Arc::new(AtomicU64::new(0));
+        let first_sends_a_to_b = Arc::new(AtomicU64::new(0));
 
         // A→B
         let h1 = tokio::spawn(forward_loop(
@@ -87,6 +89,7 @@ impl UdpProxy {
             addr_b,
             config.a_to_b,
             Arc::clone(&forwarded_a_to_b),
+            Some(Arc::clone(&first_sends_a_to_b)),
         ));
 
         // B→A
@@ -96,6 +99,7 @@ impl UdpProxy {
             addr_a,
             config.b_to_a,
             Arc::clone(&forwarded_b_to_a),
+            None,
         ));
 
         Self {
@@ -103,8 +107,16 @@ impl UdpProxy {
             addr_for_b,
             forwarded_a_to_b,
             forwarded_b_to_a,
+            first_sends_a_to_b,
             handles: vec![h1, h2],
         }
+    }
+
+    /// As [`Self::forwarded_a_to_b`], leaving out DATA packets that A sent
+    /// again (a seq not past the highest seen): what A sent of new data, plus
+    /// every other datagram.
+    pub fn first_sends_a_to_b(&self) -> u64 {
+        self.first_sends_a_to_b.load(Ordering::Relaxed)
     }
 
     /// Bytes of the datagrams that the proxy sent on from A to B so far.
@@ -131,8 +143,10 @@ async fn forward_loop(
     dest: SocketAddr,
     config: DirectionConfig,
     forwarded: Arc<AtomicU64>,
+    first_sends: Option<Arc<AtomicU64>>,
 ) {
     let mut buf = vec![0u8; 2048];
+    let mut highest_data_seq: Option<u32> = None;
 
     loop {
         let (len, _src) = match recv_sock.recv_from(&mut buf).await {
@@ -189,6 +203,18 @@ async fn forward_loop(
 
         // A delayed packet is counted now, when the decision to send it is made.
         forwarded.fetch_add(packet.len() as u64, Ordering::Relaxed);
+        // UDX header: type flags at byte 2 (DATA = 0x01), seq at bytes 12..16.
+        let resent = packet.len() >= 20 && packet[2] & 0x01 != 0 && {
+            let seq = u32::from_le_bytes([packet[12], packet[13], packet[14], packet[15]]);
+            let resent = highest_data_seq.is_some_and(|high| seq.wrapping_sub(high) as i32 <= 0);
+            if !resent {
+                highest_data_seq = Some(seq);
+            }
+            resent
+        };
+        if let Some(first_sends) = first_sends.as_ref().filter(|_| !resent) {
+            first_sends.fetch_add(packet.len() as u64, Ordering::Relaxed);
+        }
 
         if total_delay > Duration::ZERO {
             let send_sock = Arc::clone(&send_sock);
