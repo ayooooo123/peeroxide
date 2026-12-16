@@ -592,8 +592,6 @@ def main() -> int:
             pr_author_override=args.pr_author,
             commits_json_override=args.commits_json,
             cutoff_override=args.cutoff,
-            # Never skip G2/G3 by commit author date (authors control --date and --amend).
-            allow_commit_date_skip=False,
         )
         if scope.exempt_reason:
             print(f"{args.gate} ({args.tool}) SKIP (baseline ratchet verified): {scope.exempt_reason}.")

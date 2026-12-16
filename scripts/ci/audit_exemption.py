@@ -1,17 +1,15 @@
-"""Shared rebase-proof cutoff, authenticated outside-author/bot detection, and model/maker mapping.
+"""Shared rebase-proof cutoff and authenticated outside-author/bot detection.
 
-Exemption policy shared by audit gates (G1, G2, G3, G12):
+Exemption policy shared by the static audit gates (G2, G3):
 1. PR-level grandfathering uses `pull_request.created_at < cutoff`, where `cutoff` is the
    first-parent commit timestamp that landed `.github/workflows/audit-gates.yml` on `base`
    (survives rebases and regular merges; falls back to DEFAULT_CUTOFF_ISO before initial merge).
-2. Per-commit author-date grandfathering is opt-in (`allow_commit_date_skip=True`, used by G12
-   only). G2 and G3 never skip commits by author date because authors control `--date` and
-   `git commit --amend`.
-3. Bot exemptions trust ONLY authenticated GitHub logins ending in `[bot]` (never unauthenticated
+   Commits are never skipped by author date because authors control `--date` and `git commit --amend`.
+2. Bot exemptions trust ONLY authenticated GitHub logins ending in `[bot]` (never unauthenticated
    git author names or emails).
-4. Outside-author exemptions compare each commit's authenticated GitHub `author.login` against the
+3. Outside-author exemptions compare each commit's authenticated GitHub `author.login` against the
    PR author's login at runtime (never hardcoding any person's name, login, or email).
-5. Merge commits stay in G12 scope unless `git merge-tree --write-tree <p1> <p2>` proves the merge
+4. Merge commits stay in scope unless `git merge-tree --write-tree <p1> <p2>` proves the merge
    was conflict-free and its tree matches the automatic merge tree byte-for-byte (catching custom
    conflict resolutions, `--ours`/`--theirs` parent selections, evil merges, and octopus merges).
 """
@@ -20,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import urllib.error
@@ -32,107 +29,6 @@ from typing import Any
 
 DEFAULT_CUTOFF_ISO = "2026-12-08T14:00:00Z"
 WORKFLOW_RELPATH = ".github/workflows/audit-gates.yml"
-
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-TRAILER_LINE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):\s*(.+?)\s*$")
-LEAD_MODEL_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?Lead[- ]model\s*:\s*`?([^`\r\n]+?)`?\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-REVIEWED_BY_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?Reviewed-by-model\s*:\s*`?([^`\r\n]+?)`?\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-REVIEW_VERDICT_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?Review-verdict\s*:\s*`?([^`\r\n]+?)`?\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-REVIEW_HEAD_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?Review-head\s*:\s*`?([0-9a-fA-F]{7,40})`?\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-MAKER_PREFIXES: tuple[tuple[str, str], ...] = (
-    ("anthropic/", "anthropic"),
-    ("claude", "anthropic"),
-    ("opus", "anthropic"),
-    ("sonnet", "anthropic"),
-    ("haiku", "anthropic"),
-    ("fable", "anthropic"),
-    ("google/", "google"),
-    ("gemini", "google"),
-    ("neon", "google"),
-    ("gemma", "google"),
-    ("openai/", "openai"),
-    ("gpt", "openai"),
-    ("codex", "openai"),
-    ("o1", "openai"),
-    ("o3", "openai"),
-    ("o4", "openai"),
-    ("sol", "openai"),
-    ("terra", "openai"),
-    ("astra", "openai"),
-    ("deepseek", "deepseek"),
-    ("e2ee-deepseek", "deepseek"),
-    ("z-ai/", "zhipu"),
-    ("zhipu/", "zhipu"),
-    ("glm", "zhipu"),
-    ("xai/", "xai"),
-    ("x-ai/", "xai"),
-    ("grok", "xai"),
-    ("meta/", "meta"),
-    ("llama", "meta"),
-    ("mistral", "mistral"),
-    ("codestral", "mistral"),
-    ("devstral", "mistral"),
-    ("alibaba/", "alibaba"),
-    ("qwen", "alibaba"),
-)
-
-PLACEHOLDER_VALUES = {
-    "",
-    "none",
-    "n/a",
-    "na",
-    "tbd",
-    "todo",
-    "unknown",
-    "<model>",
-    "<model-name>",
-    "<name>",
-}
-
-
-def strip_html_comments(text: str) -> str:
-    return HTML_COMMENT_RE.sub("", text or "")
-
-
-def normalize_model_name(raw: str) -> str:
-    value = raw.strip().strip("`\"'")
-    if " (" in value and value.endswith(")"):
-        value = value.split(" (", 1)[0].strip()
-    return value
-
-
-def model_maker(raw: str) -> str | None:
-    """Return canonical maker name for a model string, or None if unrecognized."""
-    name = normalize_model_name(raw).lower()
-    if not name or name in PLACEHOLDER_VALUES or name.startswith("<") or name.endswith(">"):
-        return None
-    if name == "human" or name.startswith("human/") or name.startswith("human-"):
-        return "human"
-    for prefix, maker in MAKER_PREFIXES:
-        if name == prefix or name.startswith(prefix):
-            if prefix in ("o1", "o3", "o4", "sol"):
-                rest = name[len(prefix):]
-                if rest and rest[0] not in ("-", ".", "_", "/", " "):
-                    continue
-            return maker
-    return None
-
-
-def is_flash_model(raw: str) -> bool:
-    return "flash" in normalize_model_name(raw).lower()
 
 
 def parse_iso_utc(value: str) -> datetime:
@@ -223,50 +119,6 @@ def github_api_paginate(url: str, token: str | None) -> list[dict[str, Any]]:
     return items
 
 
-def parse_trailers(commit_message: str) -> dict[str, list[str]]:
-    """Extract git trailers from the final paragraph of a commit message."""
-    lines = commit_message.rstrip().splitlines()
-    trailers: dict[str, list[str]] = {}
-    if not lines:
-        return trailers
-
-    block: list[str] = []
-    for line in reversed(lines):
-        stripped = line.strip()
-        if not stripped:
-            if block:
-                break
-            continue
-        if stripped.startswith("#"):
-            continue
-        if TRAILER_LINE_RE.match(stripped):
-            block.append(stripped)
-        elif block:
-            break
-        else:
-            break
-
-    for line in reversed(block):
-        match = TRAILER_LINE_RE.match(line)
-        if match:
-            key = match.group(1).lower()
-            val = match.group(2).strip()
-            trailers.setdefault(key, []).append(val)
-    return trailers
-
-
-def extract_lead_models_from_body(body: str) -> list[str]:
-    cleaned = strip_html_comments(body)
-    found: list[str] = []
-    for match in LEAD_MODEL_RE.finditer(cleaned):
-        raw = match.group(1).strip()
-        for part in re.split(r"[,;]", raw):
-            norm = normalize_model_name(part)
-            if norm:
-                found.append(norm)
-    return found
-
-
 def is_authenticated_bot_login(login: str | None) -> bool:
     """Return True only when an authenticated GitHub login ends with `[bot]`."""
     return bool(login and login.strip().lower().endswith("[bot]"))
@@ -283,7 +135,6 @@ class CommitInfo:
     author_login: str | None
     is_merge: bool = False
     merge_edited_files: list[str] = field(default_factory=list)
-    trailers: dict[str, list[str]] = field(default_factory=dict)
     skip_reason: str | None = None
 
 
@@ -293,9 +144,6 @@ class PrScope:
     pr_number: int | None
     pr_created_at: datetime | None
     pr_author_login: str | None
-    pr_draft: bool
-    pr_body: str
-    pr_additions: int
     base_sha: str
     head_sha: str
     cutoff: datetime
@@ -389,20 +237,9 @@ def load_git_commits(root: Path, base: str, head: str) -> list[CommitInfo]:
                 author_login=None,
                 is_merge=is_merge,
                 merge_edited_files=merge_files,
-                trailers=parse_trailers(body),
             )
         )
     return commits
-
-
-def compute_diff_additions(root: Path, base: str, head: str) -> int:
-    proc = run_git(root, ["diff", "--numstat", f"{base}...{head}"], check=False)
-    total = 0
-    for line in proc.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 3 and parts[0].isdigit():
-            total += int(parts[0])
-    return total
 
 
 def files_touched_by_commits(root: Path, commits: list[CommitInfo]) -> set[str]:
@@ -432,12 +269,9 @@ def evaluate_pr_scope(
     token: str | None = None,
     pr_created_at_override: str | None = None,
     pr_author_override: str | None = None,
-    pr_draft_override: bool | None = None,
-    pr_body_override: str | None = None,
     commits_json_override: str | None = None,
     cutoff_override: str | None = None,
     workflow_relpath: str = WORKFLOW_RELPATH,
-    allow_commit_date_skip: bool = False,
 ) -> PrScope:
     event: dict[str, Any] = {}
     if event_path and Path(event_path).is_file():
@@ -456,15 +290,11 @@ def evaluate_pr_scope(
                 file=sys.stderr,
             )
 
-    is_pr = bool(pr) or any(
-        x is not None for x in (pr_created_at_override, pr_author_override, pr_draft_override, pr_body_override)
-    )
+    is_pr = bool(pr) or any(x is not None for x in (pr_created_at_override, pr_author_override))
     pr_number = int(pr["number"]) if pr and pr.get("number") is not None else None
     pr_created_raw = pr_created_at_override or (pr.get("created_at") if pr else None)
     pr_created_at = parse_iso_utc(pr_created_raw) if pr_created_raw else None
     pr_author_login = pr_author_override or ((pr.get("user") or {}).get("login") if pr else None)
-    pr_draft = pr_draft_override if pr_draft_override is not None else bool(pr.get("draft")) if pr else False
-    pr_body = pr_body_override if pr_body_override is not None else (pr.get("body") or "" if pr else "")
 
     base_ref = base or ((pr.get("base") or {}).get("sha") if pr else None) or event.get("before") or ""
     head_ref = head or ((pr.get("head") or {}).get("sha") if pr else None) or "HEAD"
@@ -517,11 +347,6 @@ def evaluate_pr_scope(
         ):
             commit.skip_reason = f"outside author '{commit.author_login}' != PR author '{pr_author_login}'"
             skipped.append(commit)
-        elif allow_commit_date_skip and commit.author_date < cutoff:
-            commit.skip_reason = (
-                f"author date {commit.author_date.isoformat()} predates cutoff {cutoff.isoformat()}"
-            )
-            skipped.append(commit)
         else:
             in_scope.append(commit)
 
@@ -529,20 +354,11 @@ def evaluate_pr_scope(
     if is_pr and skipped and in_scope:
         in_scope_files = files_touched_by_commits(root, in_scope)
 
-    pr_additions = (
-        int(pr["additions"])
-        if pr and isinstance(pr.get("additions"), int)
-        else (compute_diff_additions(root, base_sha, head_sha) if base_sha else 0)
-    )
-
     return PrScope(
         is_pr=is_pr,
         pr_number=pr_number,
         pr_created_at=pr_created_at,
         pr_author_login=pr_author_login,
-        pr_draft=pr_draft,
-        pr_body=pr_body,
-        pr_additions=pr_additions,
         base_sha=base_sha,
         head_sha=head_sha,
         cutoff=cutoff,
