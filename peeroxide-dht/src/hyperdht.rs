@@ -568,6 +568,16 @@ impl fmt::Debug for PeerConnection {
 /// (Node fails closed when its firewall throws).
 pub type PeerFirewall = Arc<dyn Fn(&[u8; 32], &NoisePayload, &Ipv4Peer) -> bool + Send + Sync>;
 
+/// Pick a blind-relay public key: a random key from `list` when non-empty,
+/// falling back to `single` otherwise.
+pub fn select_relay_key(single: Option<[u8; 32]>, list: &[[u8; 32]]) -> Option<[u8; 32]> {
+    if !list.is_empty() {
+        let idx = rand::random_range(0..list.len());
+        return Some(list[idx]);
+    }
+    single
+}
+
 /// Configuration used by the server-side handshake and holepunch handler.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -580,6 +590,10 @@ pub struct ServerConfig {
     /// `createServer({ relayThrough })`); the passive punch keeps running
     /// and moves the stream off the relay when it lands.
     pub relay_through: Option<[u8; 32]>,
+    /// Candidate blind-relay public keys for randomized per-handshake selection.
+    /// When non-empty, each server handshake selects a random key from this list
+    /// instead of falling back to [`Self::relay_through`].
+    pub relay_through_list: Vec<[u8; 32]>,
     relay_randomized_only: bool,
     relay_addresses: Vec<Ipv4Peer>,
     /// Refuse peers by public key before replying (Node `firewall`).
@@ -594,6 +608,7 @@ impl ServerConfig {
             key_pair,
             firewall,
             relay_through: None,
+            relay_through_list: Vec::new(),
             relay_randomized_only: false,
             relay_addresses: Vec::new(),
             peer_firewall: None,
@@ -618,10 +633,30 @@ impl ServerConfig {
             key_pair,
             firewall,
             relay_through,
+            relay_through_list: Vec::new(),
             relay_randomized_only: true,
             relay_addresses,
             peer_firewall: None,
         }
+    }
+
+    /// Our blind relay for one server handshake (Node `server.js:381`
+    /// `selectRelay`), with the address hints that belong to it. Hints are
+    /// known only for [`Self::relay_through`], so a key picked from
+    /// [`Self::relay_through_list`] carries none and the relay is found
+    /// through the DHT. `None` when the swarm policy withholds our relay
+    /// because our NAT is not randomized.
+    fn select_relay(&self, firewall: u64) -> Option<([u8; 32], &[Ipv4Peer])> {
+        if self.relay_randomized_only && firewall != crate::hyperdht_messages::FIREWALL_RANDOM {
+            return None;
+        }
+        let key = select_relay_key(self.relay_through, &self.relay_through_list)?;
+        let hints = if Some(key) == self.relay_through {
+            self.relay_addresses.as_slice()
+        } else {
+            &[]
+        };
+        Some((key, hints))
     }
 
     /// Whether [`Self::peer_firewall`] refuses the client of `nw`, whose
@@ -1509,6 +1544,14 @@ impl HyperDhtHandle {
     /// Returns the number of nodes in the routing table.
     pub async fn table_size(&self) -> Result<usize, HyperDhtError> {
         self.dht.table_size().await.map_err(HyperDhtError::Dht)
+    }
+
+    /// Export up to `limit` known nodes from the underlying DHT routing table,
+    /// preferring the most recently seen peers and deduplicating by `(host, port)`.
+    /// Reads the shared table, so it also works after [`Self::destroy`]
+    /// (Node `dht.toArray()` on shutdown).
+    pub fn to_array(&self, limit: usize) -> Vec<Ipv4Peer> {
+        self.dht.to_array(limit)
     }
 
     /// Returns the local port the DHT server socket is bound to.
@@ -4310,10 +4353,9 @@ async fn accept_server_handshake(
 
     // Node `server.js:381,689`: our relay (we initiate the pairing with a
     // fresh token) beats the client's.
-    let ours = config.relay_through.filter(|_| {
-        !config.relay_randomized_only || firewall == crate::hyperdht_messages::FIREWALL_RANDOM
-    });
-    let relay = match (ours, &remote_payload.relay_through) {
+    let ours = config.select_relay(firewall);
+    let our_hints: Vec<Ipv4Peer> = ours.map(|(_, hints)| hints.to_vec()).unwrap_or_default();
+    let relay = match (ours.map(|(key, _)| key), &remote_payload.relay_through) {
         (Some(public_key), _) => Some((public_key, random::<[u8; 32]>(), true)),
         (None, Some(theirs)) => Some((theirs.public_key, theirs.token, false)),
         (None, None) => None,
@@ -4344,8 +4386,7 @@ async fn accept_server_handshake(
                 public_key,
                 token,
             }),
-        relay_addresses: (ours.is_some() && !config.relay_addresses.is_empty())
-            .then(|| config.relay_addresses.clone()),
+        relay_addresses: (!our_hints.is_empty()).then(|| our_hints.clone()),
     };
 
     let noise_reply = nw.send(&reply_payload).ok()?;
@@ -4456,7 +4497,7 @@ async fn accept_server_handshake(
                 initiator,
                 local_stream_id,
                 hints: if initiator {
-                    config.relay_addresses.clone()
+                    our_hints
                 } else {
                     remote_payload.relay_addresses.clone().unwrap_or_default()
                 },
@@ -7947,9 +7988,10 @@ mod tests {
             .expect("spawn bootstrap");
         let bs_port = bs.local_port().await.expect("bootstrap port");
 
-        let (_task, handle, _rx) = spawn(&runtime, local(vec![format!("127.0.0.1:{bs_port}")], true))
-            .await
-            .expect("spawn announcer");
+        let (_task, handle, _rx) =
+            spawn(&runtime, local(vec![format!("127.0.0.1:{bs_port}")], true))
+                .await
+                .expect("spawn announcer");
         handle.bootstrapped().await.expect("bootstrapped");
 
         let key_pair = KeyPair::generate();
@@ -7962,7 +8004,10 @@ mod tests {
         let (tx_before, rx_before) = bs.wire_stats();
         let healthy = keep_relays_alive(&handle, Duration::from_millis(25), 3).await;
         let (tx_after, rx_after) = bs.wire_stats();
-        assert!(healthy, "healthy relay should complete all keepalive rounds");
+        assert!(
+            healthy,
+            "healthy relay should complete all keepalive rounds"
+        );
         assert!(
             tx_after > tx_before && rx_after > rx_before,
             "bootstrap relay should receive and answer keepalive pings"
@@ -8005,9 +8050,10 @@ mod tests {
             .expect("spawn bootstrap");
         let bs_port = bs.local_port().await.expect("bootstrap port");
 
-        let (_task, handle, _rx) = spawn(&runtime, local(vec![format!("127.0.0.1:{bs_port}")], true))
-            .await
-            .expect("spawn announcer");
+        let (_task, handle, _rx) =
+            spawn(&runtime, local(vec![format!("127.0.0.1:{bs_port}")], true))
+                .await
+                .expect("spawn announcer");
         handle.bootstrapped().await.expect("bootstrapped");
 
         let key_pair = KeyPair::generate();
@@ -8030,7 +8076,8 @@ mod tests {
             "observed peer_address change must trigger an early re-announce"
         );
         assert_eq!(
-            handle.current_relays()[0].peer_address.port, live_port,
+            handle.current_relays()[0].peer_address.port,
+            live_port,
             "current_relays peer_address must be updated to the live observed port"
         );
 
@@ -8043,7 +8090,7 @@ mod tests {
 mod passive_holepunch_helper_tests {
     use super::*;
     use crate::hyperdht_messages::{
-        FIREWALL_CONSISTENT, FIREWALL_OPEN, decode_holepunch_msg_from_bytes,
+        FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, decode_holepunch_msg_from_bytes,
     };
     use crate::messages::Ipv4Peer;
     use crate::secure_payload::SecurePayload;
@@ -8126,6 +8173,77 @@ mod passive_holepunch_helper_tests {
         assert!(
             result.puncher.primary_socket().is_some(),
             "puncher should have a primary socket"
+        );
+    }
+
+    #[test]
+    fn select_relay_key_none_when_unconfigured() {
+        assert_eq!(select_relay_key(None, &[]), None);
+    }
+
+    #[test]
+    fn select_relay_key_falls_back_to_single_when_list_empty() {
+        let single = [0xAAu8; 32];
+        assert_eq!(select_relay_key(Some(single), &[]), Some(single));
+    }
+
+    #[test]
+    fn select_relay_key_prefers_list_and_distributes_across_keys() {
+        let fallback = [0xFFu8; 32];
+        let list = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let mut counts = [0usize; 3];
+
+        for _ in 0..300 {
+            let chosen = select_relay_key(Some(fallback), &list).expect("selected relay");
+            assert_ne!(chosen, fallback, "non-empty list must take precedence");
+            let idx = list
+                .iter()
+                .position(|k| *k == chosen)
+                .expect("chosen key must come from list");
+            counts[idx] += 1;
+        }
+
+        for (i, count) in counts.iter().enumerate() {
+            assert!(
+                *count > 0,
+                "relay index {i} was never chosen in 300 draws: {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_relay_uses_list_and_sends_hints_only_for_single_relay() {
+        let single = [0xAAu8; 32];
+        let other = [0xBBu8; 32];
+        let addr: SocketAddr = "198.51.100.7:49737".parse().expect("addr");
+        let mut config = ServerConfig::for_swarm(
+            KeyPair::generate(),
+            FIREWALL_UNKNOWN,
+            Some(single),
+            Some(addr),
+        );
+        let hint = Ipv4Peer {
+            host: "198.51.100.7".into(),
+            port: 49737,
+        };
+
+        // Swarm policy: no relay of ours unless our NAT is randomized.
+        assert!(config.select_relay(FIREWALL_CONSISTENT).is_none());
+
+        assert_eq!(
+            config.select_relay(FIREWALL_RANDOM),
+            Some((single, std::slice::from_ref(&hint)))
+        );
+
+        // A list key other than `relay_through` must win and carry no hints:
+        // `relay_address` points at the single relay, not at this one.
+        config.relay_through_list = vec![other];
+        assert_eq!(config.select_relay(FIREWALL_RANDOM), Some((other, &[][..])));
+
+        config.relay_through_list = vec![single];
+        assert_eq!(
+            config.select_relay(FIREWALL_RANDOM),
+            Some((single, std::slice::from_ref(&hint)))
         );
     }
 }

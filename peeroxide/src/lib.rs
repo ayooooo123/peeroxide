@@ -84,3 +84,4 @@ pub use peeroxide_dht::hyperdht::{
     DEFAULT_BOOTSTRAP, HyperDhtHandle, ImmutablePutResult, KeyPair, MutableGetResult,
     MutablePutResult, PeerFirewall,
 };
+pub use peeroxide_dht::messages::Ipv4Peer;
