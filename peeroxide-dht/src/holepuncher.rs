@@ -126,8 +126,10 @@ pub struct Holepuncher {
     /// Invoked on every extra socket acquired during birthday-attack punching
     /// before any probe leaves it (so passive servers can arm their UDX stream
     /// firewall hook on all 256 sockets, matching Node's per-UDX-instance hook).
-    on_socket: Option<Arc<dyn Fn(&UdxSocket) + Send + Sync>>,
+    on_socket: Option<OnSocketCallback>,
 }
+
+type OnSocketCallback = Arc<dyn Fn(&UdxSocket) + Send + Sync>;
 
 /// Probe loop selected by [`Holepuncher::start_punch`] to run after
 /// any initial birthday sockets are opened.
