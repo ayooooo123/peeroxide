@@ -79,7 +79,10 @@ async fn impostor_announce() -> Result<(), Box<dyn std::error::Error>> {
     let announced = impostor
         .announce(hash(&server_keys.public_key), &KeyPair::generate(), &[])
         .await?;
-    assert!(!announced.closest_nodes.is_empty(), "the impostor announced to no node");
+    assert!(
+        !announced.closest_nodes.is_empty(),
+        "the impostor announced to no node"
+    );
 
     let (client, _) = node(&rt, &bootstrap).await?;
     let conn = timeout(
@@ -117,7 +120,11 @@ async fn offline_start() -> Result<(), Box<dyn std::error::Error>> {
 
     let rt = UdxRuntime::new()?;
     let (node, _events) = node(&rt, &bootstrap).await?;
-    assert_eq!(node.table_size().await?, 0, "no node answered the bootstrap");
+    assert_eq!(
+        node.table_size().await?,
+        0,
+        "no node answered the bootstrap"
+    );
 
     // The bootstrap node comes up.
     drop(silent);
@@ -134,7 +141,10 @@ async fn offline_start() -> Result<(), Box<dyn std::error::Error>> {
         matches!(reached, Ok(n) if n > 0),
         "the announce reached no node: {reached:?}"
     );
-    assert!(node.table_size().await? > 0, "the routing table is still empty");
+    assert!(
+        node.table_size().await? > 0,
+        "the routing table is still empty"
+    );
     let found = node.lookup(target).await?;
     assert!(
         found
@@ -153,7 +163,11 @@ async fn a_pre_auth_frame_over_4_kib_is_rejected_before_its_body() {
     // The largest length a frame can declare, and one byte over the limit.
     for (header, declared) in [([0xff, 0xff, 0xff], 0xff_ff_ff), ([0x01, 0x10, 0x00], 4097)] {
         let (mut peer, responder) = tokio::io::duplex(8192);
-        let handshake = tokio::spawn(SecretStream::new(false, responder, noise::generate_keypair()));
+        let handshake = tokio::spawn(SecretStream::new(
+            false,
+            responder,
+            noise::generate_keypair(),
+        ));
 
         // A header and no body: the handshake must not wait for it, holding
         // a buffer of the declared size.
