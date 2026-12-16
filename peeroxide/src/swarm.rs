@@ -209,8 +209,10 @@ pub struct SwarmConfig {
     /// server handshake chooses a random key from this list instead of falling
     /// back to [`Self::relay_through`].
     pub relay_through_list: Vec<[u8; 32]>,
-    /// Socket address of the relay node. When provided alongside `relay_through`,
-    /// the server connects to the relay directly instead of discovering it via DHT.
+    /// Socket address of the [`Self::relay_through`] node. The server connects
+    /// to that relay directly instead of discovering it via DHT. Keys chosen
+    /// from [`Self::relay_through_list`] other than `relay_through` have no
+    /// address and are always found via DHT.
     pub relay_address: Option<std::net::SocketAddr>,
     /// Enable the same-NAT LAN-shortcut (default `true`). When `false`,
     /// receivers ignore the loopback/private addresses advertised in the
@@ -353,8 +355,8 @@ impl SwarmHandle {
     /// table (preferring the most recently seen nodes, deduplicated).
     ///
     /// Convenience wrapper around `self.dht().to_array(limit)`.
-    pub async fn dht_nodes(&self, limit: usize) -> Vec<Ipv4Peer> {
-        self.dht.to_array(limit).await
+    pub fn dht_nodes(&self, limit: usize) -> Vec<Ipv4Peer> {
+        self.dht.to_array(limit)
     }
 
     /// The Ed25519 key pair identifying this swarm node.

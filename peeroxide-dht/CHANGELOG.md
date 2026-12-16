@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `HyperDhtConfig::connection_keep_alive` (default `DEFAULT_CONNECTION_KEEP_ALIVE`, 5000 ms; `None` = Node `connectionKeepAlive: false`).
 - `ServerConfig::peer_firewall` (`PeerFirewall`) refuses a peer by public key before the server replies, as Node `createServer({ firewall })` does. It runs after the client's Noise message is verified and before any reply, puncher, relay token or stream exists; `true` refuses, and a panicking hook refuses too. `HyperDhtServer` (from `create_server` or `create_shared_server`) and `run_server` both honor it.
 - `NoiseWrap::remote_public_key` returns the remote static key once message 1 is received.
+- `DhtConfig::nodes` seeds the routing table with saved nodes at startup (dht-rpc `nodes`); `DhtHandle::to_array` and `HyperDhtHandle::to_array` export known nodes, freshest first (dht-rpc `toArray`), and keep working after the node is destroyed.
+- `DhtConfig::defer_random_punch` delays random punching after startup and after resume (hyperdht `deferRandomPunch`).
+- `ServerConfig::relay_through_list` and `select_relay_key`: each server handshake picks a random blind relay from the list (hyperdht `relayThrough` as an array). `ServerConfig`'s relay address hints apply only to `relay_through`.
 
 ### Changed
 

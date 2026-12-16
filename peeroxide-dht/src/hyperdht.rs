@@ -640,6 +640,25 @@ impl ServerConfig {
         }
     }
 
+    /// Our blind relay for one server handshake (Node `server.js:381`
+    /// `selectRelay`), with the address hints that belong to it. Hints are
+    /// known only for [`Self::relay_through`], so a key picked from
+    /// [`Self::relay_through_list`] carries none and the relay is found
+    /// through the DHT. `None` when the swarm policy withholds our relay
+    /// because our NAT is not randomized.
+    fn select_relay(&self, firewall: u64) -> Option<([u8; 32], &[Ipv4Peer])> {
+        if self.relay_randomized_only && firewall != crate::hyperdht_messages::FIREWALL_RANDOM {
+            return None;
+        }
+        let key = select_relay_key(self.relay_through, &self.relay_through_list)?;
+        let hints = if Some(key) == self.relay_through {
+            self.relay_addresses.as_slice()
+        } else {
+            &[]
+        };
+        Some((key, hints))
+    }
+
     /// Whether [`Self::peer_firewall`] refuses the client of `nw`, whose
     /// message 1 has been received. Node `server.js:269-278`: no reply when
     /// the firewall says so or throws.
@@ -1529,8 +1548,10 @@ impl HyperDhtHandle {
 
     /// Export up to `limit` known nodes from the underlying DHT routing table,
     /// preferring the most recently seen peers and deduplicating by `(host, port)`.
-    pub async fn to_array(&self, limit: usize) -> Vec<Ipv4Peer> {
-        self.dht.to_array(limit).await
+    /// Reads the shared table, so it also works after [`Self::destroy`]
+    /// (Node `dht.toArray()` on shutdown).
+    pub fn to_array(&self, limit: usize) -> Vec<Ipv4Peer> {
+        self.dht.to_array(limit)
     }
 
     /// Returns the local port the DHT server socket is bound to.
@@ -4332,14 +4353,9 @@ async fn accept_server_handshake(
 
     // Node `server.js:381,689`: our relay (we initiate the pairing with a
     // fresh token) beats the client's.
-    let allow_our_relay =
-        !config.relay_randomized_only || firewall == crate::hyperdht_messages::FIREWALL_RANDOM;
-    let ours = if allow_our_relay {
-        select_relay_key(config.relay_through, &config.relay_through_list)
-    } else {
-        None
-    };
-    let relay = match (ours, &remote_payload.relay_through) {
+    let ours = config.select_relay(firewall);
+    let our_hints: Vec<Ipv4Peer> = ours.map(|(_, hints)| hints.to_vec()).unwrap_or_default();
+    let relay = match (ours.map(|(key, _)| key), &remote_payload.relay_through) {
         (Some(public_key), _) => Some((public_key, random::<[u8; 32]>(), true)),
         (None, Some(theirs)) => Some((theirs.public_key, theirs.token, false)),
         (None, None) => None,
@@ -4370,8 +4386,7 @@ async fn accept_server_handshake(
                 public_key,
                 token,
             }),
-        relay_addresses: (ours.is_some() && !config.relay_addresses.is_empty())
-            .then(|| config.relay_addresses.clone()),
+        relay_addresses: (!our_hints.is_empty()).then(|| our_hints.clone()),
     };
 
     let noise_reply = nw.send(&reply_payload).ok()?;
@@ -4482,7 +4497,7 @@ async fn accept_server_handshake(
                 initiator,
                 local_stream_id,
                 hints: if initiator {
-                    config.relay_addresses.clone()
+                    our_hints
                 } else {
                     remote_payload.relay_addresses.clone().unwrap_or_default()
                 },
@@ -8075,7 +8090,7 @@ mod tests {
 mod passive_holepunch_helper_tests {
     use super::*;
     use crate::hyperdht_messages::{
-        FIREWALL_CONSISTENT, FIREWALL_OPEN, decode_holepunch_msg_from_bytes,
+        FIREWALL_CONSISTENT, FIREWALL_OPEN, FIREWALL_RANDOM, decode_holepunch_msg_from_bytes,
     };
     use crate::messages::Ipv4Peer;
     use crate::secure_payload::SecurePayload;
@@ -8194,5 +8209,41 @@ mod passive_holepunch_helper_tests {
                 "relay index {i} was never chosen in 300 draws: {counts:?}"
             );
         }
+    }
+
+    #[test]
+    fn server_relay_uses_list_and_sends_hints_only_for_single_relay() {
+        let single = [0xAAu8; 32];
+        let other = [0xBBu8; 32];
+        let addr: SocketAddr = "198.51.100.7:49737".parse().expect("addr");
+        let mut config = ServerConfig::for_swarm(
+            KeyPair::generate(),
+            FIREWALL_UNKNOWN,
+            Some(single),
+            Some(addr),
+        );
+        let hint = Ipv4Peer {
+            host: "198.51.100.7".into(),
+            port: 49737,
+        };
+
+        // Swarm policy: no relay of ours unless our NAT is randomized.
+        assert!(config.select_relay(FIREWALL_CONSISTENT).is_none());
+
+        assert_eq!(
+            config.select_relay(FIREWALL_RANDOM),
+            Some((single, std::slice::from_ref(&hint)))
+        );
+
+        // A list key other than `relay_through` must win and carry no hints:
+        // `relay_address` points at the single relay, not at this one.
+        config.relay_through_list = vec![other];
+        assert_eq!(config.select_relay(FIREWALL_RANDOM), Some((other, &[][..])));
+
+        config.relay_through_list = vec![single];
+        assert_eq!(
+            config.select_relay(FIREWALL_RANDOM),
+            Some((single, std::slice::from_ref(&hint)))
+        );
     }
 }

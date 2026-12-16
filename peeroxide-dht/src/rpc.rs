@@ -308,10 +308,6 @@ enum DhtCommand {
     TableSize {
         reply_tx: oneshot::Sender<usize>,
     },
-    ToArray {
-        limit: usize,
-        reply: oneshot::Sender<Vec<Ipv4Peer>>,
-    },
     Destroy {
         reply_tx: oneshot::Sender<Result<(), DhtError>>,
     },
@@ -782,17 +778,13 @@ impl DhtHandle {
     /// Export up to `limit` known nodes from the routing table, preferring the
     /// most recently seen nodes and deduplicating by `(host, port)`.
     ///
-    /// Returns an empty `Vec` if the DHT actor is no longer running.
-    pub async fn to_array(&self, limit: usize) -> Vec<Ipv4Peer> {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(DhtCommand::ToArray { limit, reply: tx })
-            .is_err()
-        {
-            return Vec::new();
-        }
-        rx.await.unwrap_or_default()
+    /// Reads the shared table, so it also works after the node is destroyed
+    /// (Node `dht.toArray()` on shutdown).
+    pub fn to_array(&self, limit: usize) -> Vec<Ipv4Peer> {
+        self.table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_array(limit)
     }
 
     /// Destroys the running DHT node.
@@ -1937,17 +1929,6 @@ impl DhtNode {
                 let _ = reply_tx.send(size);
             }
 
-            DhtCommand::ToArray { limit, reply } => {
-                let nodes = self
-                    .table
-                    .lock()
-                    .map(|t| t.to_array(limit))
-                    .unwrap_or_default();
-                if reply.send(nodes).is_err() {
-                    tracing::trace!("to_array caller dropped before receiving result");
-                }
-            }
-
             DhtCommand::Destroy { reply_tx } => {
                 self.destroyed = true;
                 let _ = reply_tx.send(Ok(()));
@@ -2695,16 +2676,20 @@ mod tests {
         };
         let (task, handle) = spawn(&runtime, cfg).await.expect("spawn");
 
-        let all = handle.to_array(10).await;
+        let all = handle.to_array(10);
         assert_eq!(all.len(), 2);
         assert!(all.contains(&seed_a));
         assert!(all.contains(&seed_b));
 
-        let capped = handle.to_array(1).await;
+        let capped = handle.to_array(1);
         assert_eq!(capped.len(), 1);
 
         handle.destroy().await.expect("destroy");
         task.await.expect("task").expect("node");
+
+        // Node saves `dht.toArray()` while shutting down; the export must
+        // survive the actor stopping.
+        assert_eq!(handle.to_array(10).len(), 2);
     }
 
     #[tokio::test]
