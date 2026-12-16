@@ -455,51 +455,64 @@ impl Persistent {
 
     /// Handle an incoming ANNOUNCE request.
     pub fn on_announce(&mut self, req: &IncomingHyperRequest, node_id: &[u8; 32]) -> HandlerReply {
+        self.on_announce_checked(req, node_id).0
+    }
+
+    /// As [`Self::on_announce`], and return the target an accepted
+    /// self-announce (`hash(peer.public_key) == target`) is for: for a
+    /// token-only refresh, the cached target, never the request's. Only then
+    /// may the caller route that target's handshakes to the announcer, as
+    /// Node's `onannounce` does with `announceSelf`.
+    pub(crate) fn on_announce_checked(
+        &mut self,
+        req: &IncomingHyperRequest,
+        node_id: &[u8; 32],
+    ) -> (HandlerReply, Option<[u8; 32]>) {
         let target = match &req.target {
             Some(t) => *t,
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, None),
         };
         let token = match &req.token {
             Some(t) => *t,
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, None),
         };
 
         let value = match &req.value {
             Some(v) => v.clone(),
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, None),
         };
 
         let msg = match decode_announce_from_bytes(&value) {
             Ok(m) => m,
-            Err(_) => return HandlerReply::Silent,
+            Err(_) => return (HandlerReply::Silent, None),
         };
 
         // Refresh announces restore a saved record and are not signed.
         if msg.peer.is_none() {
             let refresh = match &msg.refresh {
                 Some(refresh) => refresh,
-                None => return HandlerReply::Silent,
+                None => return (HandlerReply::Silent, None),
             };
             let refresh_key = to_hex(hash(refresh));
             let stored = match self.refreshes.get_promoting(&refresh_key) {
                 Some(stored) => stored,
-                None => return HandlerReply::Silent,
+                None => return (HandlerReply::Silent, None),
             };
             let target_bytes = match stored.get(..32) {
                 Some(target_bytes) => target_bytes,
-                None => return HandlerReply::Silent,
+                None => return (HandlerReply::Silent, None),
             };
             let announce_self = match stored.get(32) {
                 Some(announce_self) => *announce_self != 0,
-                None => return HandlerReply::Silent,
+                None => return (HandlerReply::Silent, None),
             };
             let record = match stored.get(33..) {
                 Some(record) => record,
-                None => return HandlerReply::Silent,
+                None => return (HandlerReply::Silent, None),
             };
             let peer = match crate::hyperdht_messages::decode_hyper_peer_from_bytes(record) {
                 Ok(peer) => peer,
-                Err(_) => return HandlerReply::Silent,
+                Err(_) => return (HandlerReply::Silent, None),
             };
             let mut original_target = [0u8; 32];
             original_target.copy_from_slice(target_bytes);
@@ -513,23 +526,26 @@ impl Persistent {
             }
             self.refreshes.delete(&refresh_key);
             self.refreshes.set(to_hex(refresh), stored);
-            return HandlerReply::ValueNoToken(None);
+            return (
+                HandlerReply::ValueNoToken(None),
+                announce_self.then_some(original_target),
+            );
         }
 
         let peer = match &msg.peer {
             Some(p) => p.clone(),
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, None),
         };
 
         let signature = match &msg.signature {
             Some(s) => *s,
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, None),
         };
 
         // Encode peer for signature verification.
         let peer_encoded = match encode_hyper_peer_to_bytes(&peer) {
             Ok(b) => b,
-            Err(_) => return HandlerReply::Silent,
+            Err(_) => return (HandlerReply::Silent, None),
         };
 
         let refresh_bytes: &[u8] = msg.refresh.as_ref().map(|r| r.as_slice()).unwrap_or(&[]);
@@ -544,7 +560,7 @@ impl Persistent {
         );
 
         if !verify_detached(&signature, &signable, &peer.public_key) {
-            return HandlerReply::Silent;
+            return (HandlerReply::Silent, None);
         }
 
         // Limit relay addresses.
@@ -557,14 +573,14 @@ impl Persistent {
         if announce_self {
             let encoded = match encode_hyper_peer_to_bytes(&stored_peer) {
                 Ok(b) => b,
-                Err(_) => return HandlerReply::Silent,
+                Err(_) => return (HandlerReply::Silent, None),
             };
             self.router.set(target_key.clone(), encoded);
             self.records.remove(&target_key, &stored_peer.public_key);
         } else {
             let encoded = match encode_hyper_peer_to_bytes(&stored_peer) {
                 Ok(b) => b,
-                Err(_) => return HandlerReply::Silent,
+                Err(_) => return (HandlerReply::Silent, None),
             };
             self.records
                 .add(&target_key, stored_peer.public_key, encoded);
@@ -600,15 +616,17 @@ impl Persistent {
             self.refreshes.set(to_hex(refresh), refresh_record);
         }
 
+        let self_target = announce_self.then_some(target);
         if msg.lookup {
-            return match self.on_lookup(req) {
+            let reply = match self.on_lookup(req) {
                 HandlerReply::Value(value) => HandlerReply::ValueNoToken(value),
                 HandlerReply::Silent => HandlerReply::ValueNoToken(None),
                 _ => HandlerReply::ValueNoToken(None),
             };
+            return (reply, self_target);
         }
 
-        HandlerReply::ValueNoToken(None)
+        (HandlerReply::ValueNoToken(None), self_target)
     }
 
     // ── UNANNOUNCE ────────────────────────────────────────────────────────────
@@ -619,38 +637,49 @@ impl Persistent {
         req: &IncomingHyperRequest,
         node_id: &[u8; 32],
     ) -> HandlerReply {
+        self.on_unannounce_checked(req, node_id).0
+    }
+
+    /// As [`Self::on_unannounce`], and tell whether an accepted unannounce
+    /// was a self-unannounce (`hash(peer.public_key) == target`). Only then
+    /// may the target's handshake routing be dropped, as Node's `unannounce`.
+    pub(crate) fn on_unannounce_checked(
+        &mut self,
+        req: &IncomingHyperRequest,
+        node_id: &[u8; 32],
+    ) -> (HandlerReply, bool) {
         let target = match &req.target {
             Some(t) => *t,
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, false),
         };
         let token = match &req.token {
             Some(t) => *t,
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, false),
         };
 
         let value = match &req.value {
             Some(v) => v.clone(),
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, false),
         };
 
         let msg = match decode_announce_from_bytes(&value) {
             Ok(m) => m,
-            Err(_) => return HandlerReply::Silent,
+            Err(_) => return (HandlerReply::Silent, false),
         };
 
         let peer = match &msg.peer {
             Some(p) => p.clone(),
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, false),
         };
 
         let signature = match &msg.signature {
             Some(s) => *s,
-            None => return HandlerReply::Silent,
+            None => return (HandlerReply::Silent, false),
         };
 
         let peer_encoded = match encode_hyper_peer_to_bytes(&peer) {
             Ok(b) => b,
-            Err(_) => return HandlerReply::Silent,
+            Err(_) => return (HandlerReply::Silent, false),
         };
 
         let refresh_bytes: &[u8] = msg.refresh.as_ref().map(|r| r.as_slice()).unwrap_or(&[]);
@@ -665,16 +694,17 @@ impl Persistent {
         );
 
         if !verify_detached(&signature, &signable, &peer.public_key) {
-            return HandlerReply::Silent;
+            return (HandlerReply::Silent, false);
         }
 
         let target_key = to_hex(target);
         self.records.remove(&target_key, &peer.public_key);
-        if hash(&peer.public_key) == target {
+        let announce_self = hash(&peer.public_key) == target;
+        if announce_self {
             self.router.delete(&target_key);
         }
 
-        HandlerReply::ValueNoToken(None)
+        (HandlerReply::ValueNoToken(None), announce_self)
     }
 
     // ── MUTABLE_PUT ───────────────────────────────────────────────────────────

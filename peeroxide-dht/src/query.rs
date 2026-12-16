@@ -154,6 +154,9 @@ pub(crate) struct Query {
     result_tx: Option<oneshot::Sender<QueryResult>>,
     table: Arc<Mutex<RoutingTable>>,
     own_id: NodeId,
+    /// While set, the query asks no node: more are coming (bootstrap
+    /// hostnames being resolved).
+    held: bool,
 }
 
 impl Query {
@@ -198,6 +201,7 @@ impl Query {
             result_tx: Some(result_tx),
             table,
             own_id,
+            held: false,
         }
     }
 
@@ -226,6 +230,32 @@ impl Query {
         for node in nodes {
             self.add_pending_impl(node, None);
         }
+    }
+
+    /// Whether fewer than `k` nodes are waiting to be queried, as after
+    /// [`Query::add_from_table`] on a routing table with fewer than `k`
+    /// nodes. Node's `Query._open` then adds the bootstrap nodes.
+    pub(crate) fn has_few_pending(&self) -> bool {
+        self.pending.len() < self.k
+    }
+
+    /// Keep the query from asking any node until [`Query::resume`] releases
+    /// it, as Node's `Query._open` awaits every bootstrap node before the
+    /// query reads: the first found may hold no peers, and a reply from
+    /// before the wait would hold a token expired by the commit.
+    pub(crate) fn hold(&mut self) {
+        self.held = true;
+    }
+
+    /// Give a held query more nodes to ask and, if `release`, start asking
+    /// them with the routing table's nodes.
+    pub(crate) fn resume(&mut self, nodes: &[(String, u16)], release: bool) -> Vec<QueryRequest> {
+        if release {
+            self.held = false;
+            self.add_from_table();
+        }
+        self.add_nodes(nodes);
+        self.read_more()
     }
 
     /// Add explicit nodes (e.g., bootstrap or user-supplied nodes) to pending.
@@ -374,7 +404,7 @@ impl Query {
 
     /// Core "read more" driver — mirrors JS `_readMore()`.
     fn read_more(&mut self) -> Vec<QueryRequest> {
-        if self.finished || self.committing {
+        if self.finished || self.committing || self.held {
             return vec![];
         }
 
@@ -686,14 +716,23 @@ pub(crate) fn parse_bootstrap_str(s: &str) -> Option<(String, u16)> {
 pub async fn resolve_bootstrap_nodes(raw: &[String]) -> Vec<String> {
     let mut resolved = Vec::with_capacity(raw.len());
     for s in raw {
-        if let Some((host, port)) = resolve_one_bootstrap(s).await {
-            resolved.push(format!("{host}:{port}"));
+        if let Some(addr) = resolve_bootstrap_node(s, true).await {
+            resolved.push(addr);
         }
     }
     resolved
 }
 
-async fn resolve_one_bootstrap(s: &str) -> Option<(String, u16)> {
+/// Resolve one bootstrap string to `ip:port` form, as
+/// [`resolve_bootstrap_nodes`] does each. A failed DNS lookup is logged as a
+/// warning if `warn`, else at debug level, for lookups tried again and again.
+pub(crate) async fn resolve_bootstrap_node(s: &str, warn: bool) -> Option<String> {
+    resolve_one_bootstrap(s, warn)
+        .await
+        .map(|(host, port)| format!("{host}:{port}"))
+}
+
+async fn resolve_one_bootstrap(s: &str, warn: bool) -> Option<(String, u16)> {
     let last_colon = s.rfind(':')?;
     let host_part = &s[..last_colon];
     let port: u16 = s[last_colon + 1..].parse().ok()?;
@@ -706,15 +745,15 @@ async fn resolve_one_bootstrap(s: &str) -> Option<(String, u16)> {
             return Some((ip.to_string(), port));
         }
 
-        dns_resolve(hostname, port).await
+        dns_resolve(hostname, port, warn).await
     } else if host_part.parse::<std::net::IpAddr>().is_ok() {
         Some((host_part.to_string(), port))
     } else {
-        dns_resolve(host_part, port).await
+        dns_resolve(host_part, port, warn).await
     }
 }
 
-async fn dns_resolve(hostname: &str, port: u16) -> Option<(String, u16)> {
+async fn dns_resolve(hostname: &str, port: u16, warn: bool) -> Option<(String, u16)> {
     match tokio::net::lookup_host(format!("{hostname}:{port}")).await {
         Ok(mut addrs) => {
             let addr = addrs.find(|address| address.is_ipv4())?;
@@ -722,7 +761,11 @@ async fn dns_resolve(hostname: &str, port: u16) -> Option<(String, u16)> {
             Some((addr.ip().to_string(), addr.port()))
         }
         Err(e) => {
-            tracing::warn!(%hostname, err = %e, "DNS resolution failed for bootstrap node");
+            if warn {
+                tracing::warn!(%hostname, err = %e, "DNS resolution failed for bootstrap node");
+            } else {
+                tracing::debug!(%hostname, err = %e, "DNS resolution failed for bootstrap node");
+            }
             None
         }
     }
@@ -910,6 +953,90 @@ mod tests {
     }
 
     // ── add_from_table ────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_held_query_waits_for_release_after_an_empty_reply() {
+        let peer = |port| Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let (mut q, _rx) = make_query([0u8; 32]);
+        q.hold();
+        q.add_nodes(&[("127.0.0.1".into(), 7001)]);
+        // A node asked early may answer, without peers or closer nodes,
+        // while a bootstrap hostname is still being resolved.
+        if !q.poll_requests().is_empty() {
+            q.on_response(IoResponseData {
+                from: peer(7001),
+                from_id: Some(peer_id("127.0.0.1", 7001)),
+                token: None,
+                closer_nodes: vec![],
+                error: 0,
+                value: None,
+                rtt: Duration::ZERO,
+                to: peer(7000),
+            });
+        }
+        assert!(!q.is_finished(), "the held query ended before DNS finished");
+
+        // The hostname resolves to the node that holds the peers.
+        let reqs = q.resume(&[("127.0.0.1".into(), 7002)], true);
+        assert!(
+            reqs.iter()
+                .any(|r| matches!(r, QueryRequest::Query(p) if p.to.port == 7002)),
+            "the resolved node was not asked: {reqs:?}"
+        );
+        assert!(!q.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_query_ends_on_tokens_from_after_the_dns_wait() {
+        let peer = |port| Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let reply = |port, token| IoResponseData {
+            from: peer(port),
+            from_id: Some(peer_id("127.0.0.1", port)),
+            token: Some(token),
+            closer_nodes: vec![],
+            error: 0,
+            value: None,
+            rtt: Duration::ZERO,
+            to: peer(7000),
+        };
+        let asked = |reqs: &[QueryRequest], port| {
+            reqs.iter()
+                .any(|r| matches!(r, QueryRequest::Query(p) if p.to.port == port))
+        };
+        let (mut q, _rx) = make_query([0u8; 32]);
+        q.hold();
+        q.add_nodes(&[("127.0.0.1".into(), 7001)]);
+        if asked(&q.poll_requests(), 7001) {
+            q.on_response(reply(7001, [1; 32]));
+        }
+
+        // Bootstrap DNS resolves 4.5 s later, to a node that stays silent
+        // for the 4 s of its request's tries.
+        tokio::time::advance(Duration::from_millis(4500)).await;
+        let reqs = q.resume(&[("127.0.0.1".into(), 7002)], true);
+        assert!(asked(&reqs, 7002), "the resolved node was not asked");
+        if asked(&reqs, 7001) {
+            q.on_response(reply(7001, [2; 32]));
+        }
+        tokio::time::advance(Duration::from_secs(4)).await;
+        q.on_timeout(&peer(7002));
+
+        // The commit follows at once: a token from before the DNS wait
+        // would be 8.5 s old, past the 7.5 s a token may last.
+        assert!(q.is_finished());
+        let tokens: Vec<_> = q.closest_replies.iter().map(|r| r.token).collect();
+        assert_eq!(
+            tokens,
+            [Some([2; 32])],
+            "the query ended on a token from before the DNS wait"
+        );
+    }
 
     #[test]
     fn test_add_from_table_populates_pending() {

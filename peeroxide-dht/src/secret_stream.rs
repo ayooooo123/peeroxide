@@ -46,6 +46,16 @@ const IDHEADERBYTES: usize = HEADERBYTES + 32;
 /// Default maximum framed message body, matching the uint24 wire limit.
 pub const DEFAULT_MAX_FRAME_LEN: usize = 0xFF_FF_FF;
 
+/// Largest frame accepted before the peer is authenticated: the Noise
+/// handshake messages and the ID header, none of which is more than a few
+/// hundred bytes.
+const MAX_HANDSHAKE_FRAME_LEN: usize = 4096;
+
+/// How much of a frame's body is allocated before any of it has arrived. A
+/// longer body grows its buffer as it arrives, so the memory a peer holds is
+/// in proportion to what it has sent, not to the length it declared.
+const INITIAL_FRAME_ALLOC: usize = 64 * 1024;
+
 /// Namespace constants for `hyperswarm/secret-stream`.
 /// Index 0 = initiator, 1 = responder, 2 = send (unordered, unused for now).
 static NS_SECRET_STREAM: LazyLock<[[u8; 32]; 3]> = LazyLock::new(|| {
@@ -392,6 +402,8 @@ struct FrameReader {
     header_len: usize,
     body: Option<Vec<u8>>,
     body_len: usize,
+    /// The length the frame being read declared.
+    frame_len: usize,
 }
 
 impl FrameReader {
@@ -404,16 +416,25 @@ impl FrameReader {
     ) -> Poll<Result<Option<Vec<u8>>, SecretStreamError>> {
         loop {
             if let Some(body) = self.body.as_mut() {
-                while self.body_len < body.len() {
-                    let mut buf = ReadBuf::new(&mut body[self.body_len..]);
-                    match ready!(Pin::new(&mut *raw).poll_read(cx, &mut buf)) {
-                        Ok(()) if !buf.filled().is_empty() => self.body_len += buf.filled().len(),
-                        _ => {
-                            self.body = None;
-                            self.body_len = 0;
-                            return Poll::Ready(Err(SecretStreamError::UnexpectedEof));
+                loop {
+                    while self.body_len < body.len() {
+                        let mut buf = ReadBuf::new(&mut body[self.body_len..]);
+                        match ready!(Pin::new(&mut *raw).poll_read(cx, &mut buf)) {
+                            Ok(()) if !buf.filled().is_empty() => {
+                                self.body_len += buf.filled().len()
+                            }
+                            _ => {
+                                self.body = None;
+                                self.body_len = 0;
+                                return Poll::Ready(Err(SecretStreamError::UnexpectedEof));
+                            }
                         }
                     }
+                    if body.len() == self.frame_len {
+                        break;
+                    }
+                    // Double the buffer as each part of the body arrives.
+                    body.resize(body.len().saturating_mul(2).min(self.frame_len), 0);
                 }
                 self.body_len = 0;
                 return Poll::Ready(Ok(self.body.take()));
@@ -437,7 +458,8 @@ impl FrameReader {
                     max: max_frame_len,
                 }));
             }
-            self.body = Some(vec![0u8; len]);
+            self.frame_len = len;
+            self.body = Some(vec![0u8; len.min(INITIAL_FRAME_ALLOC)]);
         }
     }
 }
@@ -542,7 +564,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             write_frame(&mut raw, &m1, DEFAULT_MAX_FRAME_LEN).await?;
 
             // ← M2
-            let m2 = read_frame(&mut raw, DEFAULT_MAX_FRAME_LEN)
+            let m2 = read_frame(&mut raw, MAX_HANDSHAKE_FRAME_LEN)
                 .await?
                 .ok_or(SecretStreamError::UnexpectedEof)?;
             handshake.recv(&m2).map_err(SecretStreamError::Noise)?;
@@ -552,7 +574,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             write_frame(&mut raw, &m3, DEFAULT_MAX_FRAME_LEN).await?;
         } else {
             // ← M1
-            let m1 = read_frame(&mut raw, DEFAULT_MAX_FRAME_LEN)
+            let m1 = read_frame(&mut raw, MAX_HANDSHAKE_FRAME_LEN)
                 .await?
                 .ok_or(SecretStreamError::UnexpectedEof)?;
             handshake.recv(&m1).map_err(SecretStreamError::Noise)?;
@@ -562,7 +584,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
             write_frame(&mut raw, &m2, DEFAULT_MAX_FRAME_LEN).await?;
 
             // ← M3
-            let m3 = read_frame(&mut raw, DEFAULT_MAX_FRAME_LEN)
+            let m3 = read_frame(&mut raw, MAX_HANDSHAKE_FRAME_LEN)
                 .await?
                 .ok_or(SecretStreamError::UnexpectedEof)?;
             handshake.recv(&m3).map_err(SecretStreamError::Noise)?;
@@ -588,7 +610,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         write_frame(&mut raw, &id_msg, DEFAULT_MAX_FRAME_LEN).await?;
 
         // Read remote ID message.
-        let remote_msg = read_frame(&mut raw, DEFAULT_MAX_FRAME_LEN)
+        let remote_msg = read_frame(&mut raw, MAX_HANDSHAKE_FRAME_LEN)
             .await?
             .ok_or(SecretStreamError::UnexpectedEof)?;
         if remote_msg.len() != IDHEADERBYTES {
@@ -653,7 +675,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> SecretStream<T> {
         id_msg.extend_from_slice(&ss_header);
         write_frame(&mut raw, &id_msg, DEFAULT_MAX_FRAME_LEN).await?;
 
-        let remote_msg = read_frame(&mut raw, DEFAULT_MAX_FRAME_LEN)
+        let remote_msg = read_frame(&mut raw, MAX_HANDSHAKE_FRAME_LEN)
             .await?
             .ok_or(SecretStreamError::UnexpectedEof)?;
         if remote_msg.len() != IDHEADERBYTES {
@@ -1137,12 +1159,19 @@ async fn read_frame<R: AsyncRead + Unpin>(
             max: max_frame_len,
         });
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)
-        .await
-        .map_err(|_| SecretStreamError::UnexpectedEof)?;
-
-    Ok(Some(buf))
+    // Double the buffer as each part of the body arrives.
+    let mut buf = vec![0u8; len.min(INITIAL_FRAME_ALLOC)];
+    let mut filled = 0;
+    loop {
+        r.read_exact(&mut buf[filled..])
+            .await
+            .map_err(|_| SecretStreamError::UnexpectedEof)?;
+        filled = buf.len();
+        if filled == len {
+            return Ok(Some(buf));
+        }
+        buf.resize(filled.saturating_mul(2).min(len), 0);
+    }
 }
 
 // ── Stream ID derivation ─────────────────────────────────────────────────────
