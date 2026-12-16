@@ -48,7 +48,10 @@ async fn shutdown_before_the_hook_fires_sends_end_after_it() {
             .set_firewall_hook(&socket, DIALER, |_, _, _| true)
             .expect("set_firewall_hook");
         let mut listener = stream.into_async_stream();
-        listener.write_all(b"hello").await.expect("write before the hook fires");
+        listener
+            .write_all(b"hello")
+            .await
+            .expect("write before the hook fires");
 
         let shutdown = tokio::spawn(async move {
             let result = listener.shutdown().await;
