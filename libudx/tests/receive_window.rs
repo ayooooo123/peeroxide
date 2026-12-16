@@ -159,7 +159,13 @@ async fn stalled_sender_and_resume(reader: &mut Reader, proxy: &UdpProxy) -> Vec
 
     // The first window is already at the reader, so reaching past the resume
     // mark needs data that the sender sent after the reader started again.
+    // The clock stops when the proxy has forwarded more new data than probes
+    // carry: the time until the sender started again. The time to the resume
+    // mark would also count the recovery of packets that a slow receiver
+    // socket dropped from the burst that follows (up to an RTO).
     let start = Instant::now();
+    let stopped_at = proxy.first_sends_a_to_b();
+    let mut restarted = None;
     let mut received = Vec::with_capacity(TOTAL);
     while received.len() < RESUME_MARK {
         let chunk = reader
@@ -167,11 +173,14 @@ async fn stalled_sender_and_resume(reader: &mut Reader, proxy: &UdpProxy) -> Vec
             .await
             .expect("the stream ended before the resume mark");
         received.extend_from_slice(&chunk);
+        if restarted.is_none() && proxy.first_sends_a_to_b() - stopped_at > 65_536 {
+            restarted = Some(start.elapsed());
+        }
     }
-    let resume = start.elapsed();
+    let restarted = restarted.expect("the resume mark was reached without new data");
     assert!(
-        resume < Duration::from_millis(500),
-        "new data came only after the sender's probe timer; the window update is missing: {resume:?}"
+        restarted < Duration::from_millis(500),
+        "new data came only after the sender's probe timer; the window update is missing: {restarted:?}"
     );
 
     // Read the payload, not up to the sender's END: a stock `udx-native`
