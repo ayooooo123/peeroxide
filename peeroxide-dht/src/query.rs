@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::io::RequestParams;
 use crate::messages::{Command, Ipv4Peer};
@@ -23,6 +24,11 @@ use crate::routing_table::{K, RoutingTable};
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const DOWN_HINT_CMD: u64 = Command::DownHint as u64;
+
+/// The oldest reply a released held query keeps. A node's token lasts one
+/// to two secret rotations (7.5-15 s, `Io::drain`); a reply kept longer
+/// would make its commit be refused.
+const REPLY_MAX_AGE: Duration = Duration::from_secs(5);
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -157,6 +163,8 @@ pub(crate) struct Query {
     /// While set, the query does not finish when it runs out of nodes to
     /// ask: more are coming (bootstrap hostnames being resolved).
     held: bool,
+    /// When each node in `closest_replies` answered, by `host:port`.
+    reply_at: HashMap<String, Instant>,
 }
 
 impl Query {
@@ -202,6 +210,7 @@ impl Query {
             table,
             own_id,
             held: false,
+            reply_at: HashMap::new(),
         }
     }
 
@@ -264,10 +273,41 @@ impl Query {
         }
         if release {
             self.held = false;
+            self.ask_stale_replies_again();
             self.add_from_table();
         }
         self.add_nodes(nodes);
         self.read_more()
+    }
+
+    /// Move every closest reply older than [`REPLY_MAX_AGE`] back to the
+    /// nodes to ask, so that the query ends on fresh tokens however long it
+    /// was held: Node's query asks no node before the bootstrap hostnames
+    /// are resolved, so its tokens never age in that wait.
+    fn ask_stale_replies_again(&mut self) {
+        let now = Instant::now();
+        let replies = std::mem::take(&mut self.closest_replies);
+        for reply in replies {
+            let addr = format!("{}:{}", reply.from.host, reply.from.port);
+            let fresh = matches!(
+                self.reply_at.get(&addr),
+                Some(at) if now.duration_since(*at) < REPLY_MAX_AGE
+            );
+            match reply.from_id {
+                Some(id) if !fresh => {
+                    self.seen.remove(&addr);
+                    self.add_pending_impl(
+                        QueryNode {
+                            id,
+                            host: reply.from.host,
+                            port: reply.from.port,
+                        },
+                        None,
+                    );
+                }
+                _ => self.closest_replies.push(reply),
+            }
+        }
     }
 
     /// Add explicit nodes (e.g., bootstrap or user-supplied nodes) to pending.
@@ -328,6 +368,8 @@ impl Query {
                         rtt: data.rtt,
                         to: data.to,
                     };
+                    self.reply_at
+                        .insert(format!("{}:{}", reply.from.host, reply.from.port), Instant::now());
                     self.push_closest(reply);
                 }
             }
@@ -478,9 +520,7 @@ impl Query {
             // a node answered: that answer may hold no peers, and the query
             // would end before asking the node that has them, as Node's
             // `Query._open` awaits every bootstrap node before it starts.
-            // shortcut: a commit sent after a wait longer than one secret
-            // rotation (7.5-15 s) carries a stale token and that node refuses
-            // it; re-ask the early replies on release if DNS runs that slow.
+            // Replies that aged in the wait are asked again on release.
             if self.held {
                 return requests;
             }
@@ -1009,6 +1049,48 @@ mod tests {
             "the resolved node was not asked: {reqs:?}"
         );
         assert!(!q.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_query_asks_again_a_node_whose_token_aged() {
+        let peer = |port| Ipv4Peer {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let reply = |port, token| IoResponseData {
+            from: peer(port),
+            from_id: Some(peer_id("127.0.0.1", port)),
+            token: Some(token),
+            closer_nodes: vec![],
+            error: 0,
+            value: None,
+            rtt: Duration::ZERO,
+            to: peer(7000),
+        };
+        let asked = |reqs: &[QueryRequest], port| {
+            reqs.iter()
+                .any(|r| matches!(r, QueryRequest::Query(p) if p.to.port == port))
+        };
+        let (mut q, _rx) = make_query([0u8; 32]);
+        q.hold();
+        q.add_nodes(&[("127.0.0.1".into(), 7001), ("127.0.0.1".into(), 7002)]);
+        assert_eq!(q.poll_requests().len(), 2);
+        q.on_response(reply(7001, [1; 32]));
+
+        // Bootstrap DNS takes longer than a token lasts; 7002 answers late.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        q.on_response(reply(7002, [2; 32]));
+        let reqs = q.resume(&[], true);
+        assert!(asked(&reqs, 7001), "the stale reply was not asked again: {reqs:?}");
+        assert!(!asked(&reqs, 7002), "a fresh reply was asked again");
+        assert!(!q.is_finished(), "the query ended on a stale token");
+
+        q.on_response(reply(7001, [3; 32]));
+        assert!(q.is_finished());
+        let tokens: Vec<_> = q.closest_replies.iter().map(|r| r.token).collect();
+        assert!(tokens.contains(&Some([3; 32])), "the fresh token is missing");
+        assert!(tokens.contains(&Some([2; 32])), "the late reply is missing");
+        assert!(!tokens.contains(&Some([1; 32])), "the stale token was kept");
     }
 
     #[test]
