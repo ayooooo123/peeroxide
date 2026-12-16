@@ -262,9 +262,14 @@ impl AsyncWrite for UdxAsyncStream {
             return Poll::Ready(Ok(()));
         }
         if !this.fin_queued {
-            // Not connected (firewall hook never fired): nothing to end.
-            if inner.queue_end(None).is_err() {
-                return Poll::Ready(Ok(()));
+            // A hooked stream not yet connected queues the END to go out
+            // once the hook commits a peer; any other refusal is an error,
+            // never a silent Ok without END.
+            if let Err(e) = inner.queue_end(None) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    e.to_string(),
+                )));
             }
             this.fin_queued = true;
         }

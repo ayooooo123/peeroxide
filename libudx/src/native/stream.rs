@@ -134,6 +134,16 @@ fn seq_after(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b)) as i32 > 0
 }
 
+/// How many packets at or past `ack` the SACK `ranges` report arrived.
+fn sack_count(ack: u32, ranges: &[SackRange]) -> u32 {
+    ranges
+        .iter()
+        .filter(|range| !seq_after(ack, range.start))
+        .fold(0, |count, range| {
+            count.saturating_add(range.end.wrapping_sub(range.start))
+        })
+}
+
 // ── Packet types ─────────────────────────────────────────────────────────────
 
 /// One datagram routed to a stream's processor.
@@ -659,6 +669,11 @@ pub(crate) struct StreamInner {
     // ── Flow control ──
     /// Remote's last advertised receive window.
     send_rwnd: u32,
+    /// Seq and ACK of the packet `send_rwnd` came in (C `send_wl1`,
+    /// `send_wl2`), and how many packets past that ACK it SACKed.
+    send_wl1: u32,
+    send_wl2: u32,
+    send_wl_reported: u32,
 
     // ── Tail loss probe (C `tlp_*`, RACK §7) ──
     tlp_permitted: bool,
@@ -704,6 +719,9 @@ pub(crate) struct StreamInner {
     /// Consulted while unconnected and for packets arriving on a socket
     /// other than the stream's (C `on_firewall`, udx.c:1643).
     firewall_hook: Option<FirewallHook>,
+    /// A hook was set. Stays true while the hook is taken out to be called,
+    /// so writes and the END queue during the call instead of failing.
+    firewall_armed: bool,
 
     // ── Remote migration (`change_remote`) ──
     local_id: u32,
@@ -1036,7 +1054,7 @@ impl StreamInner {
         done: Option<oneshot::Sender<Result<()>>>,
     ) -> Result<()> {
         // A hooked stream may queue before its first packet commits a peer.
-        if !self.connected && self.firewall_hook.is_none() {
+        if !self.connected && !self.firewall_armed {
             return Err(UdxError::Io(std::io::Error::other("stream not connected")));
         }
         self.check_open()?;
@@ -1055,7 +1073,9 @@ impl StreamInner {
     /// Queue the FIN behind every write (C `udx_stream_write_end`); later
     /// writes are refused. `done` resolves once the peer ACKed it.
     pub(crate) fn queue_end(&mut self, done: Option<oneshot::Sender<Result<()>>>) -> Result<()> {
-        if !self.connected {
+        // A hooked stream sends the END after its writes once the hook
+        // commits a peer (upstream fba2f97, #41).
+        if !self.connected && !self.firewall_armed {
             return Err(UdxError::Io(std::io::Error::other("stream not connected")));
         }
         self.check_open()?;
@@ -1961,7 +1981,22 @@ impl StreamInner {
         }
         // An older ACK must not overwrite a newer window (C send_wl2).
         if !seq_after(self.remote_acked, header.ack) {
-            self.send_rwnd = header.recv_window;
+            // ACKs sent while a gap is open carry the same seq and ack; one
+            // that SACKs fewer packets past the gap was overtaken and
+            // overstates the room. A closed window opens on any of them.
+            // Port of upstream effaf70.
+            let reported = sack_count(header.ack, sacks.unwrap_or(&[]));
+            let overtaken = header.seq == self.send_wl1
+                && header.ack == self.send_wl2
+                && header.recv_window > self.send_rwnd
+                && reported < self.send_wl_reported
+                && self.send_rwnd != 0;
+            if !overtaken {
+                self.send_rwnd = header.recv_window;
+                self.send_wl1 = header.seq;
+                self.send_wl2 = header.ack;
+                self.send_wl_reported = reported;
+            }
         }
         // RACK §7.4.2: the loss probe repaired the tail.
         if self.tlp_in_flight
@@ -2147,6 +2182,10 @@ impl StreamInner {
             return;
         }
         self.receive_window.stored_out_of_order(payload.len());
+        // Copied out of the socket's shared 64 KiB receive slab: a held
+        // 1-byte body would otherwise pin the whole slab while being charged
+        // one byte. In-order bodies stay zero-copy.
+        let payload = Bytes::copy_from_slice(&payload);
         self.recv_buf.insert(seq, RecvdPacket { payload, flags });
         range_insert(&mut self.recv_ranges, next, seq);
     }
@@ -2308,6 +2347,9 @@ impl StreamInner {
             rto_timeouts: 0,
             retransmits: 0,
             send_rwnd: DEFAULT_RWND,
+            send_wl1: 0,
+            send_wl2: 0,
+            send_wl_reported: 0,
             tlp_permitted: false,
             tlp_in_flight: false,
             tlp_is_retrans: false,
@@ -2331,6 +2373,7 @@ impl StreamInner {
             relay_target: None,
             endpoint: Endpoint::default(),
             firewall_hook: None,
+            firewall_armed: false,
             local_id,
             incoming_tx,
             registrations,
@@ -2500,7 +2543,7 @@ impl UdxStream {
                     return Err(UdxError::StreamClosed);
                 }
                 // Only a hooked stream may re-arm its peer; C returns EISCONN.
-                if inner.connected && inner.firewall_hook.is_none() {
+                if inner.connected && !inner.firewall_armed {
                     return Err(UdxError::Io(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
                         "stream already connected",
@@ -2656,6 +2699,7 @@ impl UdxStream {
             inner.socket = Some(socket.clone());
             inner.notify_tx = Some(notify_tx);
             inner.firewall_hook = Some(Box::new(hook));
+            inner.firewall_armed = true;
         }
 
         self.register_on(socket)?;
@@ -2674,12 +2718,11 @@ impl UdxStream {
     /// socket and the DHT socket, say). The hook commits whichever socket
     /// the accepted packet arrives on.
     pub fn listen_on(&self, socket: &super::socket::UdxSocket) -> Result<()> {
-        if self
+        if !self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .firewall_hook
-            .is_none()
+            .firewall_armed
         {
             return Err(UdxError::Io(std::io::Error::other(
                 "stream has no firewall hook",
@@ -2918,7 +2961,7 @@ impl UdxStreamRemote {
             if inner.terminated {
                 return Err(UdxError::StreamClosed);
             }
-            if inner.firewall_hook.is_none() {
+            if !inner.firewall_armed {
                 return Err(UdxError::Io(std::io::Error::other(
                     "stream has no firewall hook",
                 )));
@@ -4842,6 +4885,36 @@ mod mtu_tests {
         assert!(inner.recv_buf.is_empty());
         assert_eq!(inner.receive_window.out_of_order_bytes(), 0);
     }
+
+    // Catches out-of-order bodies that keep the socket's 64 KiB receive slab
+    // alive while charged only their payload: 1-byte packets, each cut from
+    // its own slab (other traffic fills the slab between them), would pin
+    // far more memory than the window's byte budget.
+    #[test]
+    fn out_of_order_packets_do_not_pin_receive_slabs() {
+        const SLAB: usize = 65_536;
+        let mut inner = make_stream_inner();
+        let mut events = Vec::new();
+        // Seq 0 missing: all 100 are held out of order.
+        let slabs: Vec<Bytes> = (1..=100u32)
+            .map(|seq| {
+                let slab = Bytes::from(vec![0u8; SLAB]);
+                inner.receive_data(seq, slab.slice(..1), FLAG_DATA, &mut events);
+                slab
+            })
+            .collect();
+        assert_eq!(inner.recv_buf.len(), 100);
+        let pinned: usize = slabs
+            .iter()
+            .filter(|slab| !slab.is_unique())
+            .map(Bytes::len)
+            .sum();
+        let budget = inner.receive_window.limit_bytes() as usize;
+        assert!(
+            pinned <= budget,
+            "{pinned} slab bytes pinned by 100 held bytes, budget {budget}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6041,6 +6114,32 @@ mod rack_tests {
         }
         inner.next_seq = 4;
         (inner, t1)
+    }
+
+    /// An ACK overtaken by a newer one with the same seq and ack (it SACKs
+    /// fewer packets past the gap) must not raise the send window; a newer
+    /// one may, and a closed window opens on any (upstream effaf70).
+    #[test]
+    fn overtaken_ack_does_not_raise_the_send_window() {
+        let (mut inner, t1) = three_in_flight();
+        inner.clock = Some(t1 + ms(2));
+        let with_window = |recv_window| Header {
+            recv_window,
+            ..ack_header(1)
+        };
+        let past = |start| [SackRange { start, end: 4 }];
+        // Seq 1 missing. The newer ACK, holding more past the gap, overtook
+        // the older one and has less room.
+        inner.on_ack_packet(&with_window(50_000), Some(&past(2)));
+        inner.on_ack_packet(&with_window(60_000), Some(&past(3)));
+        assert_eq!(inner.send_rwnd, 50_000, "a stale ACK raised the window");
+        // The reader made room with nothing more past the gap.
+        inner.on_ack_packet(&with_window(70_000), Some(&past(2)));
+        assert_eq!(inner.send_rwnd, 70_000);
+        // A closed window opens on any ACK that has room.
+        inner.on_ack_packet(&with_window(0), Some(&past(2)));
+        inner.on_ack_packet(&with_window(60_000), Some(&past(3)));
+        assert_eq!(inner.send_rwnd, 60_000);
     }
 
     /// Packets the peer receives out of order inside the reorder window (C
