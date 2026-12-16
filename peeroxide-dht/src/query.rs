@@ -368,8 +368,10 @@ impl Query {
                         rtt: data.rtt,
                         to: data.to,
                     };
-                    self.reply_at
-                        .insert(format!("{}:{}", reply.from.host, reply.from.port), Instant::now());
+                    self.reply_at.insert(
+                        format!("{}:{}", reply.from.host, reply.from.port),
+                        Instant::now(),
+                    );
                     self.push_closest(reply);
                 }
             }
@@ -1081,14 +1083,20 @@ mod tests {
         tokio::time::advance(Duration::from_secs(20)).await;
         q.on_response(reply(7002, [2; 32]));
         let reqs = q.resume(&[], true);
-        assert!(asked(&reqs, 7001), "the stale reply was not asked again: {reqs:?}");
+        assert!(
+            asked(&reqs, 7001),
+            "the stale reply was not asked again: {reqs:?}"
+        );
         assert!(!asked(&reqs, 7002), "a fresh reply was asked again");
         assert!(!q.is_finished(), "the query ended on a stale token");
 
         q.on_response(reply(7001, [3; 32]));
         assert!(q.is_finished());
         let tokens: Vec<_> = q.closest_replies.iter().map(|r| r.token).collect();
-        assert!(tokens.contains(&Some([3; 32])), "the fresh token is missing");
+        assert!(
+            tokens.contains(&Some([3; 32])),
+            "the fresh token is missing"
+        );
         assert!(tokens.contains(&Some([2; 32])), "the late reply is missing");
         assert!(!tokens.contains(&Some([1; 32])), "the stale token was kept");
     }
