@@ -1,15 +1,21 @@
 #![deny(clippy::all)]
 
-//! `HyperDhtServer::close` unannounces at the nodes that took the server's
-//! last announce, as Node `Announcer.stop()` does, and starts no query.
+//! `HyperDhtServer` announces to the relays Node `Announcer` picks, and
+//! `close` unannounces at every node that took the record, as Node
+//! `Announcer.stop()` does, without a query.
 
 use std::error::Error;
 use std::time::{Duration, Instant};
 
 use libudx::UdxRuntime;
 use peeroxide_dht::crypto::hash;
-use peeroxide_dht::hyperdht::{HyperDhtConfig, KeyPair, ServerConfig, spawn};
-use peeroxide_dht::hyperdht_messages::FIREWALL_UNKNOWN;
+use peeroxide_dht::hyperdht::{HyperDhtConfig, HyperDhtHandle, KeyPair, ServerConfig, spawn};
+use peeroxide_dht::hyperdht_messages::{FIND_PEER, FIREWALL_UNKNOWN};
+use peeroxide_dht::messages::{
+    Ipv4Peer, Message, Response, decode_message, encode_response_to_bytes,
+};
+use peeroxide_dht::peer::peer_id;
+use peeroxide_dht::rpc::UserRequestParams;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -22,6 +28,180 @@ fn config(bootstrap: Vec<String>, firewalled: bool) -> HyperDhtConfig {
     config.dht.firewalled = firewalled;
     config.dht.ephemeral = Some(firewalled);
     config
+}
+
+/// How many of the nodes on `ports` hold a record for `target`.
+async fn holders(
+    client: &HyperDhtHandle,
+    ports: &[u16],
+    target: [u8; 32],
+) -> Result<usize, Box<dyn Error>> {
+    let mut held = 0;
+    for &port in ports {
+        let mut params = UserRequestParams::default();
+        params.command = FIND_PEER;
+        params.target = Some(target);
+        let reply = tokio::time::timeout(
+            TEST_TIMEOUT,
+            client.dht().request(params, "127.0.0.1", port),
+        )
+        .await??;
+        if reply.value.is_some() {
+            held += 1;
+        }
+    }
+    Ok(held)
+}
+
+/// A node that answers every request without a token, so a query picks it
+/// as a relay, and never one with a token: an ANNOUNCE commit stalls there.
+async fn stalling_node() -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let port = socket.local_addr()?.port();
+    let id = peer_id("127.0.0.1", port);
+    let task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+            let Ok(Message::Request(request)) = decode_message(&buf[..len]) else {
+                continue;
+            };
+            if request.token.is_some() {
+                continue;
+            }
+            let response = Response {
+                tid: request.tid,
+                to: Ipv4Peer {
+                    host: from.ip().to_string(),
+                    port: from.port(),
+                },
+                id: Some(id),
+                token: Some([7; 32]),
+                closer_nodes: Vec::new(),
+                error: 0,
+                value: None,
+            };
+            let Ok(bytes) = encode_response_to_bytes(&response) else {
+                continue;
+            };
+            if socket.send_to(&bytes, from).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok((port, task))
+}
+
+/// With more than 3 nodes that accept records, the server announces to 3
+/// (Node `pickBest`, `MAX_ANNOUNCE_RELAYS`), and after `close` none of the
+/// nodes holds the record.
+#[tokio::test]
+async fn close_removes_the_record_from_each_node_and_only_three_took_it()
+-> Result<(), Box<dyn Error>> {
+    let runtime = UdxRuntime::new()?;
+    let mut nodes = Vec::new();
+    let (task, first, events) = spawn(&runtime, config(vec![], false)).await?;
+    let mut ports = vec![first.local_port().await?];
+    let bootstrap = vec![format!("127.0.0.1:{}", ports[0])];
+    nodes.push((task, first, events));
+    for _ in 0..5 {
+        let (task, node, events) = spawn(&runtime, config(bootstrap.clone(), false)).await?;
+        tokio::time::timeout(TEST_TIMEOUT, node.bootstrapped()).await??;
+        ports.push(node.local_port().await?);
+        nodes.push((task, node, events));
+    }
+    let (_task, dht, events) = spawn(&runtime, config(bootstrap.clone(), true)).await?;
+    let (_client_task, client, _client_events) = spawn(&runtime, config(bootstrap, true)).await?;
+    tokio::time::timeout(TEST_TIMEOUT, dht.bootstrapped()).await??;
+    tokio::time::timeout(TEST_TIMEOUT, client.bootstrapped()).await??;
+
+    // Each node accepts a record: a plain announce commits to all of them.
+    let other = KeyPair::generate();
+    let other_target = hash(&other.public_key);
+    tokio::time::timeout(TEST_TIMEOUT, dht.announce(other_target, &other, &[])).await??;
+    assert!(holders(&client, &ports, other_target).await? >= 4);
+
+    let keys = KeyPair::generate();
+    let target = hash(&keys.public_key);
+    let mut server = dht.create_server(
+        &runtime,
+        ServerConfig::new(keys.clone(), FIREWALL_UNKNOWN),
+        events,
+    );
+    tokio::time::timeout(TEST_TIMEOUT, server.listen(&keys)).await??;
+    let held = holders(&client, &ports, target).await?;
+    assert!(
+        (1..=3).contains(&held),
+        "{held} nodes took the server's announce, not 1 to 3"
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, server.close()).await?;
+    assert_eq!(
+        holders(&client, &ports, target).await?,
+        0,
+        "a node still holds the record after close"
+    );
+    Ok(())
+}
+
+/// One relay takes the record while another never answers the commit. A
+/// close during that commit still unannounces at the relay that took it,
+/// and does not wait on the other.
+#[tokio::test]
+async fn close_during_a_stalled_commit_unannounces_at_the_relay_that_took_it()
+-> Result<(), Box<dyn Error>> {
+    let runtime = UdxRuntime::new()?;
+    let (_relay_task, relay, _relay_events) = spawn(&runtime, config(vec![], false)).await?;
+    let relay_port = relay.local_port().await?;
+    let (stalling_port, stalling_task) = stalling_node().await?;
+    let (_task, dht, events) = spawn(
+        &runtime,
+        config(
+            vec![
+                format!("127.0.0.1:{relay_port}"),
+                format!("127.0.0.1:{stalling_port}"),
+            ],
+            true,
+        ),
+    )
+    .await?;
+    let (_client_task, client, _client_events) = spawn(
+        &runtime,
+        config(vec![format!("127.0.0.1:{relay_port}")], true),
+    )
+    .await?;
+    tokio::time::timeout(TEST_TIMEOUT, client.bootstrapped()).await??;
+
+    let keys = KeyPair::generate();
+    let target = hash(&keys.public_key);
+    let mut server = dht.create_server(
+        &runtime,
+        ServerConfig::new(keys.clone(), FIREWALL_UNKNOWN),
+        events,
+    );
+    server.listen_in_background(&keys).await?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while holders(&client, &[relay_port], target).await? == 0 {
+        assert!(Instant::now() < deadline, "the relay never took the record");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Let the relay's reply reach the server; the stalled commit retries for
+    // seconds longer.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let started = Instant::now();
+    tokio::time::timeout(TEST_TIMEOUT, server.close()).await?;
+    let took = started.elapsed();
+    assert_eq!(
+        holders(&client, &[relay_port], target).await?,
+        0,
+        "the relay that took the record still holds it after close"
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "close waited on the stalled relay: {took:?}"
+    );
+    stalling_task.abort();
+    Ok(())
 }
 
 /// A server whose announce no node took closes at once. Its routing table is

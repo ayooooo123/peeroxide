@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use ed25519_dalek::SigningKey;
 use rand::random;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use libudx::{UdxAsyncStream, UdxRuntime, UdxSocket};
@@ -997,20 +997,6 @@ impl HyperDhtHandle {
         key_pair: &KeyPair,
         relay_addresses: &[Ipv4Peer],
     ) -> Result<AnnounceResult, HyperDhtError> {
-        Ok(self
-            .announce_to_relays(target, key_pair, relay_addresses)
-            .await?
-            .0)
-    }
-
-    /// [`Self::announce`], also returning the relays: the nodes (up to 3)
-    /// whose ANNOUNCE commit succeeded.
-    async fn announce_to_relays(
-        &self,
-        target: [u8; 32],
-        key_pair: &KeyPair,
-        relay_addresses: &[Ipv4Peer],
-    ) -> Result<(AnnounceResult, Vec<RelayInfo>), HyperDhtError> {
         // dht-rpc runs our commit callback instead of re-sending the
         // LOOKUP, so the query itself does not commit.
         let replies = self
@@ -1112,11 +1098,11 @@ impl HyperDhtHandle {
         // See peer_discovery::do_refresh for the parallel-join order.
         if target == hash(&key_pair.public_key) {
             if let Ok(mut guard) = self.current_relays.lock() {
-                guard.clone_from(&accepted_relays);
+                *guard = accepted_relays;
             }
         }
 
-        Ok((AnnounceResult { closest_nodes }, accepted_relays))
+        Ok(AnnounceResult { closest_nodes })
     }
 
     // ── FIND_PEER ─────────────────────────────────────────────────────────────
@@ -1277,6 +1263,91 @@ impl HyperDhtHandle {
             });
         }
         while set.join_next().await.is_some() {}
+    }
+
+    /// Node `Announcer._commit` on each of `replies` at once: ANNOUNCE our
+    /// record (with no relay addresses) there. A node is added to `relays`
+    /// the moment it takes the record, so a stop during the commits still
+    /// unannounces there. Returns the relays in the order they took it, or
+    /// `None` once `stop` fires, after every commit request has ended.
+    async fn commit_server_announce(
+        &self,
+        target: [u8; 32],
+        key_pair: &KeyPair,
+        replies: Vec<QueryReply>,
+        relays: &Arc<Mutex<Vec<Ipv4Peer>>>,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Vec<RelayInfo>>, HyperDhtError> {
+        let peer = HyperPeer {
+            public_key: key_pair.public_key,
+            relay_addresses: Vec::new(),
+        };
+        let peer_encoded = encode_hyper_peer_to_bytes(&peer)?;
+        let mut set = tokio::task::JoinSet::new();
+        for reply in replies {
+            let (Some(token), Some(node_id)) = (reply.token, reply.from_id) else {
+                continue;
+            };
+            let signable =
+                ann_signable(&target, &token, &node_id, &peer_encoded, &[], &NS_ANNOUNCE);
+            let ann = AnnounceMessage {
+                peer: Some(peer.clone()),
+                refresh: None,
+                signature: Some(sign_detached(&signable, &key_pair.secret_key)),
+                bump: 0,
+                lookup: false,
+            };
+            let params = UserRequestParams {
+                token: Some(token),
+                command: ANNOUNCE,
+                target: Some(target),
+                value: Some(encode_announce_to_bytes(&ann)?),
+                timeout_ms: None,
+                retries: None,
+            };
+            let dht = self.dht.clone();
+            let relays = Arc::clone(relays);
+            set.spawn(async move {
+                let res = match dht.request(params, &reply.from.host, reply.from.port).await {
+                    Ok(res) if res.error == 0 => res,
+                    Ok(_) => return None,
+                    Err(error) => {
+                        tracing::debug!(%error, host = %reply.from.host, port = reply.from.port, "announce commit failed");
+                        return None;
+                    }
+                };
+                {
+                    let mut relays = relays.lock().unwrap_or_else(|e| e.into_inner());
+                    if !relays.contains(&reply.from) {
+                        relays.push(reply.from.clone());
+                    }
+                }
+                // Prefer the address the ANNOUNCE reply saw over the LOOKUP
+                // reply's, so `peer_address` matches the relay's
+                // ForwardEntry (critical behind symmetric NATs).
+                Some(RelayInfo {
+                    peer_address: if res.to.port != 0 { res.to } else { reply.to },
+                    relay_address: reply.from,
+                })
+            });
+        }
+        let mut accepted = Vec::new();
+        loop {
+            tokio::select! {
+                joined = set.join_next() => match joined {
+                    Some(Ok(Some(relay))) => accepted.push(relay),
+                    Some(Ok(None)) => {}
+                    Some(Err(error)) => tracing::debug!(%error, "announce commit task failed"),
+                    None => return Ok(Some(accepted)),
+                },
+                () = stopped(stop) => {
+                    // Wait out the aborts, so no commit records a relay after
+                    // the caller took them.
+                    set.shutdown().await;
+                    return Ok(None);
+                }
+            }
+        }
     }
 
     // ── IMMUTABLE_PUT ────────────────────────────────────────────────────────
@@ -3326,9 +3397,11 @@ pub struct HyperDhtServer {
     key_pair: Option<KeyPair>,
     address: Option<ServerAddress>,
     task: Option<JoinHandle<()>>,
-    announce_task: Option<JoinHandle<()>>,
-    /// The nodes that took the last announce (Node `Announcer`'s current
-    /// `_serverRelays`), where [`Self::close`] unannounces.
+    /// The announce cycle and the switch that stops it.
+    announce_task: Option<(JoinHandle<()>, watch::Sender<bool>)>,
+    /// Every node that may hold our record: each relay that took an
+    /// announce, until a later cycle unannounces there. Node `Announcer`
+    /// `_serverRelays`; [`Self::close`] unannounces at all of them.
     relays: Arc<Mutex<Vec<Ipv4Peer>>>,
     suspended: bool,
     route_sender: Option<mpsc::UnboundedSender<ServerEvent>>,
@@ -3547,50 +3620,54 @@ impl HyperDhtServer {
         };
         let dht = self.dht.clone();
         let relays = Arc::clone(&self.relays);
-        let announce = move |dht: HyperDhtHandle, key_pair: KeyPair| {
-            let relays = Arc::clone(&relays);
-            async move {
-                match dht.announce_to_relays(target, &key_pair, &[]).await {
-                    Ok((result, accepted)) => {
-                        *relays.lock().unwrap_or_else(|e| e.into_inner()) =
-                            accepted.into_iter().map(|r| r.relay_address).collect();
-                        result.closest_nodes.is_empty()
-                    }
-                    Err(_) => true,
-                }
-            }
-        };
+        let (stop_tx, mut stop) = watch::channel(false);
         let first = if wait_first {
-            Some(announce(dht.clone(), key_pair.clone()).await)
+            announce_server(&dht, target, &key_pair, &relays, &mut stop).await
         } else {
             None
         };
         // HyperDHT must keep NAT pinholes open to its relays (3 s pings) and
         // refresh server records before they expire (100 * 3 s = 5 min),
         // matching Node `hyperdht/lib/announcer.js`.
-        self.announce_task = Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut empty = match first {
                 Some(empty) => empty,
-                None => announce(dht.clone(), key_pair.clone()).await,
+                None => match announce_server(&dht, target, &key_pair, &relays, &mut stop).await {
+                    Some(empty) => empty,
+                    None => return,
+                },
             };
             loop {
-                if empty {
-                    tokio::time::sleep(RELAY_PING_INTERVAL).await;
-                } else {
-                    keep_relays_alive(&dht, RELAY_PING_INTERVAL, RELAY_PING_ROUNDS).await;
+                let pause = async {
+                    if empty {
+                        tokio::time::sleep(RELAY_PING_INTERVAL).await;
+                    } else {
+                        keep_relays_alive(&dht, RELAY_PING_INTERVAL, RELAY_PING_ROUNDS).await;
+                    }
+                };
+                tokio::select! {
+                    () = pause => {}
+                    () = stopped(&mut stop) => return,
                 }
-                empty = announce(dht.clone(), key_pair.clone()).await;
+                empty = match announce_server(&dht, target, &key_pair, &relays, &mut stop).await {
+                    Some(empty) => empty,
+                    None => return,
+                };
             }
-        }));
+        });
+        self.announce_task = Some((task, stop_tx));
     }
 
     /// Node `Announcer.stop()`: end the announce cycle, then unannounce at
-    /// the relays of the last announce, without a query. A query here would
-    /// wait on the bootstrap nodes whenever the routing table is short.
+    /// every node that may hold our record, without a query. A query here
+    /// would wait on the bootstrap nodes whenever the routing table is
+    /// short.
     async fn stop_announcing(&mut self, force: bool) {
-        if let Some(task) = self.announce_task.take() {
-            task.abort();
-            let _ = task.await;
+        if let Some((task, stop)) = self.announce_task.take() {
+            stop.send_modify(|stopped| *stopped = true);
+            if let Err(error) = task.await {
+                tracing::debug!(%error, "server announce task failed");
+            }
             let relays =
                 std::mem::take(&mut *self.relays.lock().unwrap_or_else(|e| e.into_inner()));
             if let (Some(target), Some(key_pair)) = (self.target, &self.key_pair) {
@@ -3627,6 +3704,94 @@ const RELAY_PING_ROUNDS: usize = 100;
 /// Minimum active relays required before triggering an early refresh announce,
 /// matching Node `MIN_ACTIVE` in `hyperdht/lib/announcer.js`.
 const MIN_ACTIVE_RELAYS: usize = 3;
+
+/// The closest replies a server picks its relays from, by RTT: Node
+/// `RTT_CANDIDATE_WINDOW` in `hyperdht/lib/announcer.js`.
+const RTT_CANDIDATE_WINDOW: usize = 8;
+
+/// The relays a server announces to: Node `MAX_ANNOUNCE_RELAYS`.
+const MAX_ANNOUNCE_RELAYS: usize = 3;
+
+/// Node `pickBest`: of the closest replies (closest first), the fastest 3.
+fn pick_best(mut replies: Vec<QueryReply>) -> Vec<QueryReply> {
+    replies.truncate(RTT_CANDIDATE_WINDOW);
+    replies.sort_by_key(|reply| reply.rtt);
+    replies.truncate(MAX_ANNOUNCE_RELAYS);
+    replies
+}
+
+/// Resolves once the server stops announcing. A dropped sender means the
+/// server is gone, which stops it too.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if let Err(error) = stop.wait_for(|stopped| *stopped).await {
+        tracing::trace!(%error, "server announce stop sender dropped");
+    }
+}
+
+/// One cycle of Node `Announcer._update`: look up `target`, commit our record
+/// to the best replies, then unannounce at the relays of earlier cycles that
+/// did not take it again. Returns `None` once `stop` fires, else whether no
+/// relay took the record.
+async fn announce_server(
+    dht: &HyperDhtHandle,
+    target: [u8; 32],
+    key_pair: &KeyPair,
+    relays: &Arc<Mutex<Vec<Ipv4Peer>>>,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<bool> {
+    let query = dht.dht.query(UserQueryParams {
+        target,
+        command: LOOKUP,
+        value: None,
+        commit: false,
+        concurrency: None,
+    });
+    let replies = tokio::select! {
+        replies = query => match replies {
+            Ok(replies) => replies,
+            // Node ignores a failed query and commits to what replied.
+            Err(error) => {
+                tracing::debug!(%error, "server announce query failed");
+                Vec::new()
+            }
+        },
+        () = stopped(stop) => return None,
+    };
+
+    let previous = relays.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let accepted = match dht
+        .commit_server_announce(target, key_pair, pick_best(replies), relays, stop)
+        .await
+    {
+        Ok(Some(accepted)) => accepted,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::debug!(%error, "server announce not encoded");
+            Vec::new()
+        }
+    };
+    // Node `this.relays = relays`: where clients' handshakes reach us.
+    if let Ok(mut guard) = dht.current_relays.lock() {
+        guard.clone_from(&accepted);
+    }
+
+    let stale: Vec<Ipv4Peer> = previous
+        .into_iter()
+        .filter(|relay| !accepted.iter().any(|r| &r.relay_address == relay))
+        .collect();
+    if !stale.is_empty() {
+        tokio::select! {
+            () = dht.unannounce_at(target, key_pair, stale.clone(), false) => {}
+            // Still in `relays`, so the stop unannounces there.
+            () = stopped(stop) => return None,
+        }
+        relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|relay| !stale.contains(relay));
+    }
+    Some(accepted.is_empty())
+}
 
 /// Keep NAT pinholes open to each relay in `dht.current_relays()` by pinging
 /// them every `interval` for up to `rounds` iterations.
@@ -3686,7 +3851,7 @@ async fn keep_relays_alive(
 
 impl Drop for HyperDhtServer {
     fn drop(&mut self) {
-        if let Some(task) = self.announce_task.take() {
+        if let Some((task, _)) = self.announce_task.take() {
             task.abort();
         }
         self.stop_routing();
