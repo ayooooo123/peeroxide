@@ -1267,17 +1267,18 @@ impl HyperDhtHandle {
 
     /// Node `Announcer._commit` on each of `replies` at once: ANNOUNCE our
     /// record (with no relay addresses) there. A node is added to `relays`
-    /// the moment it takes the record, so a stop during the commits still
-    /// unannounces there. Returns the relays in the order they took it, or
-    /// `None` once `stop` fires, after every commit request has ended.
+    /// the moment it takes the record. Returns the relays in the order they
+    /// took it, once every commit request has ended: answered, or out of
+    /// retries. A stop does not cut this short, as Node `_stop` awaits
+    /// `_active`: a dropped request would leave its retries in the io queue,
+    /// and a retry could publish the record after the stop unannounced.
     async fn commit_server_announce(
         &self,
         target: [u8; 32],
         key_pair: &KeyPair,
         replies: Vec<QueryReply>,
         relays: &Arc<Mutex<Vec<Ipv4Peer>>>,
-        stop: &mut watch::Receiver<bool>,
-    ) -> Result<Option<Vec<RelayInfo>>, HyperDhtError> {
+    ) -> Result<Vec<RelayInfo>, HyperDhtError> {
         let peer = HyperPeer {
             public_key: key_pair.public_key,
             relay_addresses: Vec::new(),
@@ -1332,22 +1333,14 @@ impl HyperDhtHandle {
             });
         }
         let mut accepted = Vec::new();
-        loop {
-            tokio::select! {
-                joined = set.join_next() => match joined {
-                    Some(Ok(Some(relay))) => accepted.push(relay),
-                    Some(Ok(None)) => {}
-                    Some(Err(error)) => tracing::debug!(%error, "announce commit task failed"),
-                    None => return Ok(Some(accepted)),
-                },
-                () = stopped(stop) => {
-                    // Wait out the aborts, so no commit records a relay after
-                    // the caller took them.
-                    set.shutdown().await;
-                    return Ok(None);
-                }
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Some(relay)) => accepted.push(relay),
+                Ok(None) => {}
+                Err(error) => tracing::debug!(%error, "announce commit task failed"),
             }
         }
+        Ok(accepted)
     }
 
     // ── IMMUTABLE_PUT ────────────────────────────────────────────────────────
@@ -3658,10 +3651,10 @@ impl HyperDhtServer {
         self.announce_task = Some((task, stop_tx));
     }
 
-    /// Node `Announcer.stop()`: end the announce cycle, then unannounce at
-    /// every node that may hold our record, without a query. A query here
-    /// would wait on the bootstrap nodes whenever the routing table is
-    /// short.
+    /// Node `Announcer.stop()`: end the announce cycle, waiting for commits
+    /// in flight, then unannounce at every node that may hold our record,
+    /// without a query. A query here would wait on the bootstrap nodes
+    /// whenever the routing table is short.
     async fn stop_announcing(&mut self, force: bool) {
         if let Some((task, stop)) = self.announce_task.take() {
             stop.send_modify(|stopped| *stopped = true);
@@ -3730,8 +3723,9 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 
 /// One cycle of Node `Announcer._update`: look up `target`, commit our record
 /// to the best replies, then unannounce at the relays of earlier cycles that
-/// did not take it again. Returns `None` once `stop` fires, else whether no
-/// relay took the record.
+/// did not take it again. A stop ends the query or the pause at once, and
+/// the commits once each has ended. Returns `None` once `stop` fires, else
+/// whether no relay took the record.
 async fn announce_server(
     dht: &HyperDhtHandle,
     target: [u8; 32],
@@ -3760,16 +3754,19 @@ async fn announce_server(
 
     let previous = relays.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let accepted = match dht
-        .commit_server_announce(target, key_pair, pick_best(replies), relays, stop)
+        .commit_server_announce(target, key_pair, pick_best(replies), relays)
         .await
     {
-        Ok(Some(accepted)) => accepted,
-        Ok(None) => return None,
+        Ok(accepted) => accepted,
         Err(error) => {
             tracing::debug!(%error, "server announce not encoded");
             Vec::new()
         }
     };
+    // Node `_update`: `if (this.stopped || this.suspended) return`.
+    if *stop.borrow() {
+        return None;
+    }
     // Node `this.relays = relays`: where clients' handshakes reach us.
     if let Ok(mut guard) = dht.current_relays.lock() {
         guard.clone_from(&accepted);

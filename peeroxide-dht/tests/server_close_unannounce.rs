@@ -5,12 +5,14 @@
 //! `Announcer.stop()` does, without a query.
 
 use std::error::Error;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use libudx::UdxRuntime;
 use peeroxide_dht::crypto::hash;
 use peeroxide_dht::hyperdht::{HyperDhtConfig, HyperDhtHandle, KeyPair, ServerConfig, spawn};
-use peeroxide_dht::hyperdht_messages::{FIND_PEER, FIREWALL_UNKNOWN};
+use peeroxide_dht::hyperdht_messages::{ANNOUNCE, FIND_PEER, FIREWALL_UNKNOWN, UNANNOUNCE};
 use peeroxide_dht::messages::{
     Ipv4Peer, Message, Response, decode_message, encode_response_to_bytes,
 };
@@ -53,20 +55,56 @@ async fn holders(
     Ok(held)
 }
 
+/// What a [`fake_relay`] saw and holds.
+#[derive(Default)]
+struct FakeRelay {
+    /// ANNOUNCE requests received, dropped ones included.
+    announces: AtomicUsize,
+    /// Whether it holds the server's record.
+    held: AtomicBool,
+}
+
 /// A node that answers every request without a token, so a query picks it
-/// as a relay, and never one with a token: an ANNOUNCE commit stalls there.
-async fn stalling_node() -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+/// as a relay. It drops each ANNOUNCE before the `accept_from`-th (counted
+/// from 0), takes the rest, and serves and removes the record by FIND_PEER
+/// and UNANNOUNCE. With `None` it answers no ANNOUNCE: a commit stalls.
+async fn fake_relay(
+    accept_from: Option<usize>,
+) -> Result<(u16, Arc<FakeRelay>, tokio::task::JoinHandle<()>), Box<dyn Error>> {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let port = socket.local_addr()?.port();
     let id = peer_id("127.0.0.1", port);
+    let state = Arc::new(FakeRelay::default());
+    let relay = Arc::clone(&state);
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         while let Ok((len, from)) = socket.recv_from(&mut buf).await {
             let Ok(Message::Request(request)) = decode_message(&buf[..len]) else {
                 continue;
             };
+            let mut value = None;
             if request.token.is_some() {
-                continue;
+                if request.internal {
+                    continue;
+                }
+                match request.command {
+                    ANNOUNCE => {
+                        let seen = relay.announces.fetch_add(1, Ordering::SeqCst);
+                        match accept_from {
+                            Some(first) if seen >= first => {
+                                relay.held.store(true, Ordering::SeqCst)
+                            }
+                            _ => continue,
+                        }
+                    }
+                    UNANNOUNCE => relay.held.store(false, Ordering::SeqCst),
+                    _ => continue,
+                }
+            } else if !request.internal
+                && request.command == FIND_PEER
+                && relay.held.load(Ordering::SeqCst)
+            {
+                value = Some(vec![0; 32]);
             }
             let response = Response {
                 tid: request.tid,
@@ -78,7 +116,7 @@ async fn stalling_node() -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn E
                 token: Some([7; 32]),
                 closer_nodes: Vec::new(),
                 error: 0,
-                value: None,
+                value,
             };
             let Ok(bytes) = encode_response_to_bytes(&response) else {
                 continue;
@@ -88,7 +126,47 @@ async fn stalling_node() -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn E
             }
         }
     });
-    Ok((port, task))
+    Ok((port, state, task))
+}
+
+/// The relay drops the first ANNOUNCE and takes its retry. A close while
+/// the retry is pending waits for that commit, as Node `_stop` awaits it,
+/// then unannounces there: no retry publishes the record after close.
+#[tokio::test]
+async fn close_while_an_announce_retry_is_pending_leaves_no_record() -> Result<(), Box<dyn Error>> {
+    let runtime = UdxRuntime::new()?;
+    let (relay_port, relay, relay_task) = fake_relay(Some(1)).await?;
+    let (_task, dht, events) = spawn(
+        &runtime,
+        config(vec![format!("127.0.0.1:{relay_port}")], true),
+    )
+    .await?;
+    let keys = KeyPair::generate();
+    let mut server = dht.create_server(
+        &runtime,
+        ServerConfig::new(keys.clone(), FIREWALL_UNKNOWN),
+        events,
+    );
+    server.listen_in_background(&keys).await?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while relay.announces.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the relay got no ANNOUNCE");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, server.close()).await?;
+    // Past the retry (1 s request timeout), were it left in the io queue.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        relay.announces.load(Ordering::SeqCst) >= 2,
+        "the ANNOUNCE was never retried"
+    );
+    assert!(
+        !relay.held.load(Ordering::SeqCst),
+        "a retried ANNOUNCE published the record after close"
+    );
+    relay_task.abort();
+    Ok(())
 }
 
 /// With more than 3 nodes that accept records, the server announces to 3
@@ -144,15 +222,14 @@ async fn close_removes_the_record_from_each_node_and_only_three_took_it()
 }
 
 /// One relay takes the record while another never answers the commit. A
-/// close during that commit still unannounces at the relay that took it,
-/// and does not wait on the other.
+/// close during that commit still unannounces at the relay that took it.
 #[tokio::test]
 async fn close_during_a_stalled_commit_unannounces_at_the_relay_that_took_it()
 -> Result<(), Box<dyn Error>> {
     let runtime = UdxRuntime::new()?;
     let (_relay_task, relay, _relay_events) = spawn(&runtime, config(vec![], false)).await?;
     let relay_port = relay.local_port().await?;
-    let (stalling_port, stalling_task) = stalling_node().await?;
+    let (stalling_port, _stalling, stalling_task) = fake_relay(None).await?;
     let (_task, dht, events) = spawn(
         &runtime,
         config(
@@ -188,17 +265,11 @@ async fn close_during_a_stalled_commit_unannounces_at_the_relay_that_took_it()
     // seconds longer.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let started = Instant::now();
     tokio::time::timeout(TEST_TIMEOUT, server.close()).await?;
-    let took = started.elapsed();
     assert_eq!(
         holders(&client, &[relay_port], target).await?,
         0,
         "the relay that took the record still holds it after close"
-    );
-    assert!(
-        took < Duration::from_secs(1),
-        "close waited on the stalled relay: {took:?}"
     );
     stalling_task.abort();
     Ok(())
