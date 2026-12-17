@@ -60,16 +60,39 @@ async fn holders(
 struct FakeRelay {
     /// ANNOUNCE requests received, dropped ones included.
     announces: AtomicUsize,
+    /// UNANNOUNCE requests received.
+    unannounces: AtomicUsize,
     /// Whether it holds the server's record.
     held: AtomicBool,
 }
 
-/// A node that answers every request without a token, so a query picks it
-/// as a relay. It drops each ANNOUNCE before the `accept_from`-th (counted
-/// from 0), takes the rest, and serves and removes the record by FIND_PEER
-/// and UNANNOUNCE. With `None` it answers no ANNOUNCE: a commit stalls.
+/// What a [`fake_relay`] does with an ANNOUNCE.
+#[derive(Clone, Copy)]
+enum Take {
+    /// No reply: the request is lost.
+    Drop,
+    /// An error reply.
+    Refuse,
+    /// Stores the record and replies.
+    Accept,
+}
+
+/// How a [`fake_relay`] behaves.
+#[derive(Clone, Copy)]
+struct Rules {
+    /// By the ANNOUNCE's index, counted from 0.
+    announce: fn(usize) -> Take,
+    /// Whether an UNANNOUNCE, which always removes the record, is answered.
+    ack_unannounce: bool,
+    /// Whether an internal request, such as the server's relay ping, is
+    /// answered while the record is held.
+    answer_pings: bool,
+}
+
+/// A node that answers every other request without a token, so a query
+/// picks it as a relay, and serves the record by FIND_PEER.
 async fn fake_relay(
-    accept_from: Option<usize>,
+    rules: Rules,
 ) -> Result<(u16, Arc<FakeRelay>, tokio::task::JoinHandle<()>), Box<dyn Error>> {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let port = socket.local_addr()?.port();
@@ -83,6 +106,7 @@ async fn fake_relay(
                 continue;
             };
             let mut value = None;
+            let mut error = 0;
             if request.token.is_some() {
                 if request.internal {
                     continue;
@@ -90,16 +114,23 @@ async fn fake_relay(
                 match request.command {
                     ANNOUNCE => {
                         let seen = relay.announces.fetch_add(1, Ordering::SeqCst);
-                        match accept_from {
-                            Some(first) if seen >= first => {
-                                relay.held.store(true, Ordering::SeqCst)
-                            }
-                            _ => continue,
+                        match (rules.announce)(seen) {
+                            Take::Drop => continue,
+                            Take::Refuse => error = 1,
+                            Take::Accept => relay.held.store(true, Ordering::SeqCst),
                         }
                     }
-                    UNANNOUNCE => relay.held.store(false, Ordering::SeqCst),
+                    UNANNOUNCE => {
+                        relay.held.store(false, Ordering::SeqCst);
+                        relay.unannounces.fetch_add(1, Ordering::SeqCst);
+                        if !rules.ack_unannounce {
+                            continue;
+                        }
+                    }
                     _ => continue,
                 }
+            } else if request.internal && !rules.answer_pings && relay.held.load(Ordering::SeqCst) {
+                continue;
             } else if !request.internal
                 && request.command == FIND_PEER
                 && relay.held.load(Ordering::SeqCst)
@@ -115,7 +146,7 @@ async fn fake_relay(
                 id: Some(id),
                 token: Some([7; 32]),
                 closer_nodes: Vec::new(),
-                error: 0,
+                error,
                 value,
             };
             let Ok(bytes) = encode_response_to_bytes(&response) else {
@@ -135,7 +166,12 @@ async fn fake_relay(
 #[tokio::test]
 async fn close_while_an_announce_retry_is_pending_leaves_no_record() -> Result<(), Box<dyn Error>> {
     let runtime = UdxRuntime::new()?;
-    let (relay_port, relay, relay_task) = fake_relay(Some(1)).await?;
+    let (relay_port, relay, relay_task) = fake_relay(Rules {
+        announce: |index| if index == 0 { Take::Drop } else { Take::Accept },
+        ack_unannounce: true,
+        answer_pings: true,
+    })
+    .await?;
     let (_task, dht, events) = spawn(
         &runtime,
         config(vec![format!("127.0.0.1:{relay_port}")], true),
@@ -164,6 +200,70 @@ async fn close_while_an_announce_retry_is_pending_leaves_no_record() -> Result<(
     assert!(
         !relay.held.load(Ordering::SeqCst),
         "a retried ANNOUNCE published the record after close"
+    );
+    relay_task.abort();
+    Ok(())
+}
+
+/// The relay refuses the server's second announce, so the server cleans the
+/// record off it; the relay removes it, but its ack is lost and the
+/// UNANNOUNCE is retried. A suspend and quick resume (the last topic left
+/// and joined again) waits out that cleanup first, as Node `_stop` awaits
+/// `_unannounceAll(removed)`: no late retry removes the record the resume
+/// just published.
+#[tokio::test]
+async fn a_quick_rejoin_keeps_its_record_when_an_unannounce_ack_was_lost()
+-> Result<(), Box<dyn Error>> {
+    let runtime = UdxRuntime::new()?;
+    let (relay_port, relay, relay_task) = fake_relay(Rules {
+        announce: |index| {
+            if index == 1 {
+                Take::Refuse
+            } else {
+                Take::Accept
+            }
+        },
+        ack_unannounce: false,
+        // A lost ping makes the server announce again.
+        answer_pings: false,
+    })
+    .await?;
+    let (_task, dht, events) = spawn(
+        &runtime,
+        config(vec![format!("127.0.0.1:{relay_port}")], true),
+    )
+    .await?;
+    let keys = KeyPair::generate();
+    let mut server = dht.create_server(
+        &runtime,
+        ServerConfig::new(keys.clone(), FIREWALL_UNKNOWN),
+        events,
+    );
+    tokio::time::timeout(TEST_TIMEOUT, server.listen(&keys)).await??;
+    assert!(
+        relay.held.load(Ordering::SeqCst),
+        "the relay never took the record"
+    );
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while relay.unannounces.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the server never cleaned the relay"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, server.suspend()).await??;
+    tokio::time::timeout(TEST_TIMEOUT, server.resume()).await??;
+    assert!(
+        relay.announces.load(Ordering::SeqCst) >= 3,
+        "the resume did not announce"
+    );
+    // Past every retry (1 s request timeout), were they left in the io queue.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert!(
+        relay.held.load(Ordering::SeqCst),
+        "a late UNANNOUNCE retry removed the record the resume published"
     );
     relay_task.abort();
     Ok(())
@@ -229,7 +329,12 @@ async fn close_during_a_stalled_commit_unannounces_at_the_relay_that_took_it()
     let runtime = UdxRuntime::new()?;
     let (_relay_task, relay, _relay_events) = spawn(&runtime, config(vec![], false)).await?;
     let relay_port = relay.local_port().await?;
-    let (stalling_port, _stalling, stalling_task) = fake_relay(None).await?;
+    let (stalling_port, _stalling, stalling_task) = fake_relay(Rules {
+        announce: |_| Take::Drop,
+        ack_unannounce: true,
+        answer_pings: true,
+    })
+    .await?;
     let (_task, dht, events) = spawn(
         &runtime,
         config(

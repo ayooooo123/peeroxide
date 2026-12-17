@@ -3724,8 +3724,8 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 /// One cycle of Node `Announcer._update`: look up `target`, commit our record
 /// to the best replies, then unannounce at the relays of earlier cycles that
 /// did not take it again. A stop ends the query or the pause at once, and
-/// the commits once each has ended. Returns `None` once `stop` fires, else
-/// whether no relay took the record.
+/// the commits and that cleanup once each request has ended. Returns `None`
+/// once `stop` fires, else whether no relay took the record.
 async fn announce_server(
     dht: &HyperDhtHandle,
     target: [u8; 32],
@@ -3777,11 +3777,12 @@ async fn announce_server(
         .filter(|relay| !accepted.iter().any(|r| &r.relay_address == relay))
         .collect();
     if !stale.is_empty() {
-        tokio::select! {
-            () = dht.unannounce_at(target, key_pair, stale.clone(), false) => {}
-            // Still in `relays`, so the stop unannounces there.
-            () = stopped(stop) => return None,
-        }
+        // Not cut short by a stop, as Node `_stop` awaits `_active`, which
+        // awaits `_unannounceAll(removed)`. A dropped request would leave its
+        // UNANNOUNCE retries in the io queue; a late one could remove the
+        // record a quick resume just published.
+        dht.unannounce_at(target, key_pair, stale.clone(), false)
+            .await;
         relays
             .lock()
             .unwrap_or_else(|e| e.into_inner())
