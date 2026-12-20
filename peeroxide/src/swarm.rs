@@ -688,7 +688,6 @@ fn prepare_spawn_configs(config: &mut SwarmConfig, key_pair: &KeyPair) -> SpawnC
     SpawnConfigs { dht, server }
 }
 
-
 /// Create and start a Hyperswarm instance.
 ///
 /// The spawned swarm discovers peers by topic and establishes encrypted
