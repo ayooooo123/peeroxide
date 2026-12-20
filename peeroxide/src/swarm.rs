@@ -1882,6 +1882,34 @@ mod tests {
         assert_eq!(server.relay_through_list, relays);
     }
 
+    /// Runs the real `spawn` on loopback with no bootstrap nodes. The swarm's
+    /// `nodes` reach the routing table only if `spawn` starts the DHT with
+    /// the prepared config.
+    #[tokio::test]
+    async fn spawn_starts_dht_with_swarm_nodes() {
+        let node = Ipv4Peer {
+            host: "192.0.2.1".into(),
+            port: 49737,
+        };
+        let mut config = SwarmConfig {
+            nodes: vec![node.clone()],
+            eager: true,
+            ..SwarmConfig::default()
+        };
+        config.dht.dht.host = "127.0.0.1".into();
+        config.dht.dht.bootstrap = vec![];
+        config.dht.dht.ephemeral = Some(true);
+
+        let (task, handle, _conns) = spawn(config).await.expect("spawn");
+        let nodes = handle.dht_nodes(16);
+        handle.destroy().await.expect("destroy");
+        task.abort();
+        assert!(
+            nodes.contains(&node),
+            "DHT table lacks swarm node: {nodes:?}"
+        );
+    }
+
     #[test]
     fn retry_delay_first_attempt_unproven() {
         let info = PeerInfo::new([0u8; 32], vec![]);
