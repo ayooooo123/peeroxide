@@ -664,24 +664,28 @@ struct ConnectAttemptResult {
 }
 
 // ── Spawn ────────────────────────────────────────────────────────────────────
-/// Copies the swarm-level DHT options into the nested DHT config.
-fn apply_dht_overrides(config: &mut SwarmConfig) {
-    if !config.nodes.is_empty() {
-        config.dht.dht.nodes.append(&mut config.nodes);
-    }
-    config.dht.dht.defer_random_punch |= config.defer_random_punch;
+/// The DHT and server configs that `spawn` starts with. `spawn` gets both
+/// only from [`prepare_spawn_configs`].
+struct SpawnConfigs {
+    dht: HyperDhtConfig,
+    server: ServerConfig,
 }
 
-/// Builds the swarm's server config from the swarm-level options.
-fn swarm_server_config(key_pair: &KeyPair, config: &SwarmConfig) -> ServerConfig {
-    let mut server_config = ServerConfig::for_swarm(
+/// Moves the DHT config out of `config`, copies the swarm-level options
+/// into it, and builds the server config.
+fn prepare_spawn_configs(config: &mut SwarmConfig, key_pair: &KeyPair) -> SpawnConfigs {
+    let mut dht = std::mem::take(&mut config.dht);
+    dht.dht.nodes.append(&mut config.nodes);
+    dht.dht.defer_random_punch |= config.defer_random_punch;
+
+    let mut server = ServerConfig::for_swarm(
         key_pair.clone(),
         config.firewall,
         config.relay_through,
         config.relay_address,
     );
-    server_config.relay_through_list = config.relay_through_list.clone();
-    server_config
+    server.relay_through_list = config.relay_through_list.clone();
+    SpawnConfigs { dht, server }
 }
 
 
@@ -705,10 +709,12 @@ pub async fn spawn(
     let key_pair = config.key_pair.take().unwrap_or_else(KeyPair::generate);
     let runtime = UdxRuntime::new()?;
 
-    apply_dht_overrides(&mut config);
+    let SpawnConfigs {
+        dht: dht_config,
+        server: mut server_config,
+    } = prepare_spawn_configs(&mut config, &key_pair);
 
-    let (dht_join, dht, _server_rx) =
-        hyperdht::spawn(&runtime, std::mem::take(&mut config.dht)).await?;
+    let (dht_join, dht, _server_rx) = hyperdht::spawn(&runtime, dht_config).await?;
     if !config.eager {
         dht.bootstrapped().await?;
     }
@@ -740,7 +746,6 @@ pub async fn spawn(
     let (connect_result_tx, connect_result_rx) = mpsc::unbounded_channel::<ConnectAttemptResult>();
     let (retry_tx, retry_rx) = mpsc::unbounded_channel::<[u8; 32]>();
 
-    let mut server_config = swarm_server_config(&key_pair, &config);
     // Hyperswarm `_handleFirewall`: our own key is always refused, then the
     // caller's firewall decides.
     let own_key = key_pair.public_key;
@@ -1861,7 +1866,7 @@ mod tests {
     #[test]
     fn spawn_copies_swarm_fields_into_dht_and_server_config() {
         let node = Ipv4Peer {
-            host: "10.0.0.1".into(),
+            host: "192.0.2.1".into(),
             port: 49737,
         };
         let relays = vec![[1u8; 32], [2u8; 32]];
@@ -1872,11 +1877,9 @@ mod tests {
             ..SwarmConfig::default()
         };
 
-        apply_dht_overrides(&mut config);
-        assert_eq!(config.dht.dht.nodes, vec![node]);
-        assert!(config.dht.dht.defer_random_punch);
-
-        let server = swarm_server_config(&KeyPair::generate(), &config);
+        let SpawnConfigs { dht, server } = prepare_spawn_configs(&mut config, &KeyPair::generate());
+        assert_eq!(dht.dht.nodes, vec![node]);
+        assert!(dht.dht.defer_random_punch);
         assert_eq!(server.relay_through_list, relays);
     }
 
