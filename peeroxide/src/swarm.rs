@@ -664,6 +664,29 @@ struct ConnectAttemptResult {
 }
 
 // ── Spawn ────────────────────────────────────────────────────────────────────
+/// The DHT and server configs that `spawn` starts with. `spawn` gets both
+/// only from [`prepare_spawn_configs`].
+struct SpawnConfigs {
+    dht: HyperDhtConfig,
+    server: ServerConfig,
+}
+
+/// Moves the DHT config out of `config`, copies the swarm-level options
+/// into it, and builds the server config.
+fn prepare_spawn_configs(config: &mut SwarmConfig, key_pair: &KeyPair) -> SpawnConfigs {
+    let mut dht = std::mem::take(&mut config.dht);
+    dht.dht.nodes.append(&mut config.nodes);
+    dht.dht.defer_random_punch |= config.defer_random_punch;
+
+    let mut server = ServerConfig::for_swarm(
+        key_pair.clone(),
+        config.firewall,
+        config.relay_through,
+        config.relay_address,
+    );
+    server.relay_through_list = config.relay_through_list.clone();
+    SpawnConfigs { dht, server }
+}
 
 /// Create and start a Hyperswarm instance.
 ///
@@ -682,15 +705,15 @@ struct ConnectAttemptResult {
 pub async fn spawn(
     mut config: SwarmConfig,
 ) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
-    let key_pair = config.key_pair.unwrap_or_else(KeyPair::generate);
+    let key_pair = config.key_pair.take().unwrap_or_else(KeyPair::generate);
     let runtime = UdxRuntime::new()?;
 
-    if !config.nodes.is_empty() {
-        config.dht.dht.nodes.append(&mut config.nodes);
-    }
-    config.dht.dht.defer_random_punch |= config.defer_random_punch;
+    let SpawnConfigs {
+        dht: dht_config,
+        server: mut server_config,
+    } = prepare_spawn_configs(&mut config, &key_pair);
 
-    let (dht_join, dht, _server_rx) = hyperdht::spawn(&runtime, config.dht).await?;
+    let (dht_join, dht, _server_rx) = hyperdht::spawn(&runtime, dht_config).await?;
     if !config.eager {
         dht.bootstrapped().await?;
     }
@@ -722,13 +745,6 @@ pub async fn spawn(
     let (connect_result_tx, connect_result_rx) = mpsc::unbounded_channel::<ConnectAttemptResult>();
     let (retry_tx, retry_rx) = mpsc::unbounded_channel::<[u8; 32]>();
 
-    let mut server_config = ServerConfig::for_swarm(
-        key_pair.clone(),
-        config.firewall,
-        config.relay_through,
-        config.relay_address,
-    );
-    server_config.relay_through_list = config.relay_through_list.clone();
     // Hyperswarm `_handleFirewall`: our own key is always refused, then the
     // caller's firewall decides.
     let own_key = key_pair.public_key;
@@ -1845,6 +1861,54 @@ impl SwarmActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_copies_swarm_fields_into_dht_and_server_config() {
+        let node = Ipv4Peer {
+            host: "192.0.2.1".into(),
+            port: 49737,
+        };
+        let relays = vec![[1u8; 32], [2u8; 32]];
+        let mut config = SwarmConfig {
+            nodes: vec![node.clone()],
+            defer_random_punch: true,
+            relay_through_list: relays.clone(),
+            ..SwarmConfig::default()
+        };
+
+        let SpawnConfigs { dht, server } = prepare_spawn_configs(&mut config, &KeyPair::generate());
+        assert_eq!(dht.dht.nodes, vec![node]);
+        assert!(dht.dht.defer_random_punch);
+        assert_eq!(server.relay_through_list, relays);
+    }
+
+    /// Runs the real `spawn` on loopback with no bootstrap nodes. The swarm's
+    /// `nodes` reach the routing table only if `spawn` starts the DHT with
+    /// the prepared config.
+    #[tokio::test]
+    async fn spawn_starts_dht_with_swarm_nodes() {
+        let node = Ipv4Peer {
+            host: "192.0.2.1".into(),
+            port: 49737,
+        };
+        let mut config = SwarmConfig {
+            nodes: vec![node.clone()],
+            eager: true,
+            ..SwarmConfig::default()
+        };
+        config.dht.dht.host = "127.0.0.1".into();
+        config.dht.dht.bootstrap = vec![];
+        config.dht.dht.ephemeral = Some(true);
+
+        let (task, handle, _conns) = spawn(config).await.expect("spawn");
+        let nodes = handle.dht_nodes(16);
+        handle.destroy().await.expect("destroy");
+        task.abort();
+        assert!(
+            nodes.contains(&node),
+            "DHT table lacks swarm node: {nodes:?}"
+        );
+    }
 
     #[test]
     fn retry_delay_first_attempt_unproven() {
