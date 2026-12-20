@@ -664,6 +664,26 @@ struct ConnectAttemptResult {
 }
 
 // ── Spawn ────────────────────────────────────────────────────────────────────
+/// Copies the swarm-level DHT options into the nested DHT config.
+fn apply_dht_overrides(config: &mut SwarmConfig) {
+    if !config.nodes.is_empty() {
+        config.dht.dht.nodes.append(&mut config.nodes);
+    }
+    config.dht.dht.defer_random_punch |= config.defer_random_punch;
+}
+
+/// Builds the swarm's server config from the swarm-level options.
+fn swarm_server_config(key_pair: &KeyPair, config: &SwarmConfig) -> ServerConfig {
+    let mut server_config = ServerConfig::for_swarm(
+        key_pair.clone(),
+        config.firewall,
+        config.relay_through,
+        config.relay_address,
+    );
+    server_config.relay_through_list = config.relay_through_list.clone();
+    server_config
+}
+
 
 /// Create and start a Hyperswarm instance.
 ///
@@ -682,15 +702,13 @@ struct ConnectAttemptResult {
 pub async fn spawn(
     mut config: SwarmConfig,
 ) -> Result<(JoinHandle<()>, SwarmHandle, mpsc::Receiver<SwarmConnection>), SwarmError> {
-    let key_pair = config.key_pair.unwrap_or_else(KeyPair::generate);
+    let key_pair = config.key_pair.take().unwrap_or_else(KeyPair::generate);
     let runtime = UdxRuntime::new()?;
 
-    if !config.nodes.is_empty() {
-        config.dht.dht.nodes.append(&mut config.nodes);
-    }
-    config.dht.dht.defer_random_punch |= config.defer_random_punch;
+    apply_dht_overrides(&mut config);
 
-    let (dht_join, dht, _server_rx) = hyperdht::spawn(&runtime, config.dht).await?;
+    let (dht_join, dht, _server_rx) =
+        hyperdht::spawn(&runtime, std::mem::take(&mut config.dht)).await?;
     if !config.eager {
         dht.bootstrapped().await?;
     }
@@ -722,13 +740,7 @@ pub async fn spawn(
     let (connect_result_tx, connect_result_rx) = mpsc::unbounded_channel::<ConnectAttemptResult>();
     let (retry_tx, retry_rx) = mpsc::unbounded_channel::<[u8; 32]>();
 
-    let mut server_config = ServerConfig::for_swarm(
-        key_pair.clone(),
-        config.firewall,
-        config.relay_through,
-        config.relay_address,
-    );
-    server_config.relay_through_list = config.relay_through_list.clone();
+    let mut server_config = swarm_server_config(&key_pair, &config);
     // Hyperswarm `_handleFirewall`: our own key is always refused, then the
     // caller's firewall decides.
     let own_key = key_pair.public_key;
@@ -1845,6 +1857,28 @@ impl SwarmActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_copies_swarm_fields_into_dht_and_server_config() {
+        let node = Ipv4Peer {
+            host: "10.0.0.1".into(),
+            port: 49737,
+        };
+        let relays = vec![[1u8; 32], [2u8; 32]];
+        let mut config = SwarmConfig {
+            nodes: vec![node.clone()],
+            defer_random_punch: true,
+            relay_through_list: relays.clone(),
+            ..SwarmConfig::default()
+        };
+
+        apply_dht_overrides(&mut config);
+        assert_eq!(config.dht.dht.nodes, vec![node]);
+        assert!(config.dht.dht.defer_random_punch);
+
+        let server = swarm_server_config(&KeyPair::generate(), &config);
+        assert_eq!(server.relay_through_list, relays);
+    }
 
     #[test]
     fn retry_delay_first_attempt_unproven() {
