@@ -1,26 +1,13 @@
 # peeroxide
 
+`peeroxide` is a pure-Rust implementation of the Hyperswarm P2P networking stack, wire-compatible with the Node.js reference network. It is built for Rust application developers and CLI users who need topic-based peer discovery, NAT hole-punching, and encrypted streams that interoperate directly with Node.js Hyperswarm peers.
+
 [![CI](https://github.com/Rightbracket/peeroxide/actions/workflows/ci.yml/badge.svg)](https://github.com/Rightbracket/peeroxide/actions/workflows/ci.yml)
 [![MSRV](https://img.shields.io/badge/MSRV-1.85-blue)](https://blog.rust-lang.org/2025/02/20/Rust-1.85.0.html)
 
-Rust implementation of the Hyperswarm P2P networking stack, wire-compatible with the existing Node.js network.
-
-This project is a faithful port targeting full interoperability with the existing Hyperswarm network. Node.js peers can discover and connect to Rust peers and vice versa.
-
-## Architecture
-
-```
-peeroxide-cli          — command-line toolkit (lookup, announce, ping, cp, dd, chat, init)
-└── peeroxide          — topic-based peer discovery + connection management (Hyperswarm)
-    └── peeroxide-dht  — Kademlia DHT, Noise handshakes, hole-punching, relay (HyperDHT)
-        └── libudx     — reliable UDP transport with BBR congestion control (libudx)
-```
-
 ## Install the CLI
 
-The `peeroxide` CLI bundles several subcommands (`lookup`, `announce`, `ping`, `cp`, `dd`, `chat`, `node`, `init`).
-The CLI was built as an example of how to use the library, and also serves as a convenient toolkit for interacting with the network from the terminal to test connectivity, share files, or chat with peers.
-No Rust toolchain is needed for the prebuilt CLI route.
+The `peeroxide` CLI bundles eight subcommands (`init`, `node`, `lookup`, `announce`, `ping`, `cp`, `dd`, `chat`) for testing connectivity, transferring files, or chatting over Hyperswarm. Prebuilt binaries need no Rust toolchain.
 
 **Homebrew (macOS / Linux):**
 
@@ -28,7 +15,7 @@ No Rust toolchain is needed for the prebuilt CLI route.
 brew install rightbracket/peeroxide/peeroxide
 ```
 
-Homebrew will auto-tap `rightbracket/peeroxide` on first use. Prebuilt binaries are published for macOS (universal Apple Silicon + Intel), Linux x86_64 (glibc), and Linux aarch64 (glibc).
+Homebrew auto-taps `rightbracket/peeroxide` on first use. Prebuilt binaries ship for macOS (universal Apple Silicon + Intel), Linux `x86_64` (glibc), and Linux `aarch64` (glibc).
 
 **Cargo:**
 
@@ -42,16 +29,16 @@ cargo install peeroxide-cli
 brew install --HEAD rightbracket/peeroxide/peeroxide
 ```
 
-After install:
+Verify the install:
 
 ```bash
 peeroxide --help
 peeroxide chat --help
 ```
 
-Tap details and upgrade / uninstall instructions: <https://github.com/Rightbracket/homebrew-peeroxide>.
+Tap details, upgrades, and uninstall steps live in <https://github.com/Rightbracket/homebrew-peeroxide>.
 
-## Quick Start (library)
+## Quick Start (Library)
 
 ```rust
 use peeroxide::{spawn, discovery_key, JoinOpts, SwarmConfig};
@@ -71,39 +58,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Crates
+## Architecture & Crates
 
-- **peeroxide** [![Crates.io](https://img.shields.io/crates/v/peeroxide.svg)](https://crates.io/crates/peeroxide)  
-  High-level swarm management and topic-based discovery.
-- **peeroxide-dht** [![Crates.io](https://img.shields.io/crates/v/peeroxide-dht.svg)](https://crates.io/crates/peeroxide-dht)  
-  HyperDHT implementation including Kademlia, hole-punching, and Noise handshakes.
-- **libudx** [![Crates.io](https://img.shields.io/crates/v/libudx.svg)](https://crates.io/crates/libudx)  
-  Pure Rust implementation of the UDX protocol with BBR congestion control.
-- **peeroxide-cli** [![Crates.io](https://img.shields.io/crates/v/peeroxide-cli.svg)](https://crates.io/crates/peeroxide-cli)  
-  Command-line toolkit (`peeroxide` binary): `lookup`, `announce`, `ping`, `cp`, `dd`, `chat`, `init`.
+```text
+peeroxide-cli          — command-line toolkit (init, node, lookup, announce, ping, cp, dd, chat)
+└── peeroxide          — topic-based peer discovery + connection management (Hyperswarm)
+    └── peeroxide-dht  — Kademlia DHT, Noise handshakes, hole-punching, relay (HyperDHT)
+        └── libudx     — reliable UDP transport with BBR congestion control (libudx)
+```
+
+- **peeroxide** [![Crates.io](https://img.shields.io/crates/v/peeroxide.svg)](https://crates.io/crates/peeroxide) — High-level swarm management and topic-based discovery.
+- **peeroxide-dht** [![Crates.io](https://img.shields.io/crates/v/peeroxide-dht.svg)](https://crates.io/crates/peeroxide-dht) — HyperDHT implementation including Kademlia routing, hole-punching, and Noise handshakes.
+- **libudx** [![Crates.io](https://img.shields.io/crates/v/libudx.svg)](https://crates.io/crates/libudx) — Pure-Rust UDX protocol with BBR congestion control.
+- **peeroxide-cli** [![Crates.io](https://img.shields.io/crates/v/peeroxide-cli.svg)](https://crates.io/crates/peeroxide-cli) — Terminal toolkit (`peeroxide` binary).
 
 ## Interoperability
 
-All layers are validated via golden byte fixtures and live cross-language interop tests against Node.js reference implementations. The stack uses pure Rust crypto (RustCrypto) and excludes C dependencies. It targets the Rust 2024 edition and uses the tokio async runtime.
+All layers are validated with golden byte fixtures and live cross-language interop tests against the Node.js reference implementations. The stack uses pure-Rust cryptography (RustCrypto), has no C dependencies, targets Rust 2024 edition (MSRV 1.85), and runs on Tokio.
 
-The local PearTube fork reuses the received packet allocation for its payload,
-and sends ready ACKs without spawning a task per datagram. ACK contents,
-congestion control, pacing,
-retransmission and the wire format are unchanged.
+This fork reuses the received packet allocation for its payload and sends ready ACKs without spawning a task per datagram. ACK contents, congestion control, pacing, retransmission, and the wire format are unchanged.
 
-## Reference Implementations
-
-This work implements the protocols defined in the following reference projects:
+Reference implementations:
 - [hyperswarm](https://github.com/holepunchto/hyperswarm)
 - [hyperdht](https://github.com/holepunchto/hyperdht)
 - [dht-rpc](https://github.com/holepunchto/dht-rpc)
 - [hyperswarm-secret-stream](https://github.com/holepunchto/hyperswarm-secret-stream)
 - [libudx](https://github.com/holepunchto/libudx)
 
-## Status
+## Documentation & Contributing
 
-Version 1.0.0 — initial public release. The full protocol stack is implemented and validated, including live network interoperability with the Node.js reference implementation.
+- Full CLI and protocol guides live in [`docs/`](docs/src/SUMMARY.md) (build locally with `mdbook build docs/`).
+- UDX wire details live in [`libudx/PROTOCOL.md`](libudx/PROTOCOL.md).
+- See [`CONTRIBUTING.md`](CONTRIBUTING.md) for test suites, clippy checks, and the PR checklist, and [`VISIBILITY_POLICY.md`](VISIBILITY_POLICY.md) for public API rules.
 
 ## License
 
-Dual-licensed under MIT OR Apache-2.0. See THIRD_PARTY_NOTICES for upstream license details.
+Dual-licensed under MIT OR Apache-2.0. See [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES) for upstream license details.
