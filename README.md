@@ -7,7 +7,7 @@
 
 ## Install the CLI
 
-The `peeroxide` CLI bundles eight subcommands (`init`, `node`, `lookup`, `announce`, `ping`, `cp`, `dd`, `chat`) for testing connectivity, transferring files, or chatting over Hyperswarm. Prebuilt binaries need no Rust toolchain.
+The `peeroxide` CLI bundles nine subcommands (`init`, `node`, `lookup`, `announce`, `relay`, `ping`, `cp`, `dd`, `chat`) for testing connectivity, transferring files, or chatting over Hyperswarm. Prebuilt binaries need no Rust toolchain.
 
 **Homebrew (macOS / Linux):**
 
@@ -61,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Architecture & Crates
 
 ```text
-peeroxide-cli          — command-line toolkit (init, node, lookup, announce, ping, cp, dd, chat)
+peeroxide-cli          — command-line toolkit (init, node, lookup, announce, relay, ping, cp, dd, chat)
 └── peeroxide          — topic-based peer discovery + connection management (Hyperswarm)
     └── peeroxide-dht  — Kademlia DHT, Noise handshakes, hole-punching, relay (HyperDHT)
         └── libudx     — reliable UDP transport with BBR congestion control (libudx)
