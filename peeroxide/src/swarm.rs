@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::error::SwarmError;
+use crate::health::{HealthCounters, SwarmHealth};
 use crate::peer_discovery::{DiscoveryEvent, PeerDiscoveryConfig, run_discovery};
 use crate::peer_info::{PeerInfo, Priority};
 use libudx::{RuntimeHandle, UdxRuntime};
@@ -315,6 +316,7 @@ pub struct SwarmHandle {
     cmd_tx: mpsc::Sender<SwarmCommand>,
     dht: HyperDhtHandle,
     key_pair: KeyPair,
+    health: Arc<HealthCounters>,
 }
 
 impl SwarmHandle {
@@ -357,6 +359,15 @@ impl SwarmHandle {
     /// Convenience wrapper around `self.dht().to_array(limit)`.
     pub fn dht_nodes(&self, limit: usize) -> Vec<Ipv4Peer> {
         self.dht.to_array(limit)
+    }
+
+    /// When each server topic last announced, and how many connections the
+    /// swarm has dialled and received since it was spawned.
+    ///
+    /// A host polls this to notice a swarm that no peer reaches any more.
+    /// It reads counters only: nothing is sent and the swarm does not change.
+    pub fn health(&self) -> SwarmHealth {
+        self.health.snapshot()
     }
 
     /// The Ed25519 key pair identifying this swarm node.
@@ -635,6 +646,7 @@ struct SwarmActor {
     aborts: Arc<Mutex<Vec<libudx::UdxStreamAbort>>>,
     queue: Vec<[u8; 32]>,
     connect_result_tx: mpsc::UnboundedSender<ConnectAttemptResult>,
+    health: Arc<HealthCounters>,
     /// Fires when a failed peer's retry backoff elapses (`lib/retry-timer.js`).
     retry_tx: mpsc::UnboundedSender<[u8; 32]>,
 
@@ -760,6 +772,7 @@ pub async fn spawn(
 
     let handle_dht = dht.clone();
     let handle_key_pair = key_pair.clone();
+    let health = Arc::new(HealthCounters::default());
 
     let actor = SwarmActor {
         key_pair,
@@ -780,6 +793,7 @@ pub async fn spawn(
         aborts: Arc::new(Mutex::new(Vec::new())),
         queue: Vec::new(),
         connect_result_tx,
+        health: health.clone(),
         retry_tx,
         suspended: false,
         listening: false,
@@ -816,6 +830,7 @@ pub async fn spawn(
         cmd_tx,
         dht: handle_dht,
         key_pair: handle_key_pair,
+        health,
     };
     Ok((join, handle, conn_rx))
 }
@@ -1092,10 +1107,12 @@ impl SwarmActor {
     fn spawn_discovery(&mut self, topic: [u8; 32], server: bool, client: bool) {
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
+        self.health.track(topic, server);
         let config = PeerDiscoveryConfig {
             topic,
             is_server: server,
             is_client: client,
+            health: self.health.clone(),
         };
         let dht = self.dht.clone();
         let key_pair = self.key_pair.clone();
@@ -1373,6 +1390,7 @@ impl SwarmActor {
 
     async fn do_leave(&mut self, topic: [u8; 32]) -> Result<(), SwarmError> {
         if let Some(state) = self.topics.remove(&topic) {
+            self.health.track(topic, false);
             for waiter in state.refresh_waiters {
                 let _ = waiter.send(Ok(()));
             }
@@ -1587,6 +1605,9 @@ impl SwarmActor {
             return;
         }
 
+        self.health
+            .inbound_connections
+            .fetch_add(1, Ordering::Relaxed);
         self.retire_if_dead(&pk);
         let replace_existing = if let Some(entry) = self.all_connections.get(&pk) {
             match &entry.state {
@@ -1709,6 +1730,7 @@ impl SwarmActor {
             connect_opts.local_connection = self.config.local_connection;
             let relay_cfg = self.config.relay_through;
             let relay_list = self.config.relay_through_list.clone();
+            self.health.dials_attempted.fetch_add(1, Ordering::Relaxed);
 
             let task = tokio::spawn(async move {
                 let conn_runtime = UdxRuntime::shared(rh);
@@ -1747,6 +1769,9 @@ impl SwarmActor {
     }
 
     fn handle_connect_result(&mut self, result: ConnectAttemptResult) {
+        if result.result.is_ok() {
+            self.health.dials_succeeded.fetch_add(1, Ordering::Relaxed);
+        }
         let pk = result.public_key;
         let generation = result.generation;
         let current = self.all_connections.get(&pk).is_some_and(|entry| {
