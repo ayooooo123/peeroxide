@@ -374,8 +374,10 @@ async fn health_reports_announces_and_connections() {
         assert_eq!(health.announces[0].last_failed, None);
 
         client.join(topic, join_opts(false, true)).await?;
-        next_conn(&mut server_conns, "the server side").await;
-        next_conn(&mut client_conns, "the client side").await;
+        // Held until the counters are read: a dropped side closes, and the
+        // client dials again.
+        let _server_conn = next_conn(&mut server_conns, "the server side").await;
+        let _client_conn = next_conn(&mut client_conns, "the client side").await;
         let (server_health, client_health) = (server.health(), client.health());
         assert_eq!(server_health.inbound_connections, 1, "{server_health:?}");
         assert_eq!(server_health.dials_attempted, 0, "{server_health:?}");

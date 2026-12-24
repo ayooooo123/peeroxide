@@ -14,7 +14,8 @@ pub struct TopicAnnounce {
     /// The joined topic.
     pub topic: [u8; 32],
     /// When the DHT last accepted an announce of this topic. `None` until the
-    /// first one lands.
+    /// first one lands. One node that stored it is enough, so this does not
+    /// prove that peers can connect.
     pub last_ok: Option<SystemTime>,
     /// When an announce of this topic last failed.
     pub last_failed: Option<SystemTime>,
@@ -31,7 +32,8 @@ pub struct SwarmHealth {
     pub dials_succeeded: u64,
     /// Inbound connections whose handshake reached the swarm.
     pub inbound_connections: u64,
-    /// One entry for each topic joined as a server, in no fixed order.
+    /// One entry for each topic joined as a server, in no fixed order. A topic
+    /// joined while the swarm is suspended appears once it resumes.
     pub announces: Vec<TopicAnnounce>,
 }
 
@@ -84,5 +86,36 @@ impl HealthCounters {
             inbound_connections: self.inbound_connections.load(Ordering::Relaxed),
             announces: self.announces().values().copied().collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOPIC: [u8; 32] = [7; 32];
+
+    #[test]
+    fn a_failed_announce_keeps_the_last_good_one() {
+        let counters = HealthCounters::default();
+        counters.track(TOPIC, true);
+        counters.announced(&TOPIC, true);
+        let ok = counters.snapshot().announces[0];
+        assert!(ok.last_ok.is_some());
+        assert_eq!(ok.last_failed, None);
+
+        counters.announced(&TOPIC, false);
+        let failed = counters.snapshot().announces[0];
+        assert_eq!(failed.last_ok, ok.last_ok);
+        assert!(failed.last_failed.is_some());
+    }
+
+    #[test]
+    fn an_announce_that_lands_after_the_leave_does_not_bring_the_topic_back() {
+        let counters = HealthCounters::default();
+        counters.track(TOPIC, true);
+        counters.track(TOPIC, false);
+        counters.announced(&TOPIC, true);
+        assert_eq!(counters.snapshot().announces, []);
     }
 }
