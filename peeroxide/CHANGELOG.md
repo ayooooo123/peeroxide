@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SwarmConfig::peer_firewall` refuses inbound peers by public key before the server replies (Node hyperswarm `firewall`). It checks inbound handshakes only; peers the swarm dials are not passed to it.
 - `SwarmConfig::nodes` and `SwarmHandle::dht_nodes` save and restore the DHT routing table across restarts; `Ipv4Peer` is re-exported.
 - `SwarmConfig::defer_random_punch` delays random punching after startup and resume.
+- `SwarmHandle::health` reports when each server topic last announced and last failed to announce, and counts the dials started, the dials completed and the inbound connections since spawn.
 - `SwarmConfig::relay_through_list` picks a random blind relay for each relayed dial and each server handshake. `SwarmConfig::relay_address` applies only to `relay_through`.
 
 ### Changed

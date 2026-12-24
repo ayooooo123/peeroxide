@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rand::Rng;
@@ -51,6 +52,7 @@ pub(crate) struct PeerDiscoveryConfig {
     pub topic: [u8; 32],
     pub is_server: bool,
     pub is_client: bool,
+    pub health: Arc<crate::health::HealthCounters>,
 }
 
 fn drain_latest_refresh(rx: &mut mpsc::UnboundedReceiver<u64>, initial: u64) -> u64 {
@@ -174,7 +176,9 @@ async fn announce_server_topic(
     } else {
         relay_addresses.to_vec()
     };
-    match dht.announce(config.topic, key_pair, &topic_relays).await {
+    let announced = dht.announce(config.topic, key_pair, &topic_relays).await;
+    config.health.announced(&config.topic, announced.is_ok());
+    match announced {
         Ok(result) => {
             tracing::debug!(
                 closest = result.closest_nodes.len(),

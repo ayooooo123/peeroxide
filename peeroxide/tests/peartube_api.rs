@@ -18,6 +18,9 @@
 //!   suspended is announced only after `resume()`.
 //! - `destroy_with_force_stops_the_swarm`: both destroy variants unregister
 //!   the server and leave the handle reporting `Destroyed`.
+//! - `health_reports_announces_and_connections`: `health()` has no Node
+//!   counterpart. It reports when a server topic last announced and counts
+//!   dials and inbound connections, so a host can see a swarm nobody reaches.
 
 use std::time::Duration;
 
@@ -341,6 +344,53 @@ async fn join_peer_connects_and_moves_data_without_a_topic() {
             .map_err(|_| "timed out reading on the listening peer")??
             .ok_or("server stream closed before data")?;
         assert_eq!(got, b"pong");
+
+        server.destroy().await?;
+        client.destroy().await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn health_reports_announces_and_connections() {
+    with_timeout("health", async {
+        let net = Testnet::start().await?;
+        let topic = [0x48; 32];
+        let (_server_task, server, mut server_conns) = net.swarm().await?;
+        let (_client_task, client, mut client_conns) = net.swarm().await?;
+        assert_eq!(server.health(), peeroxide::SwarmHealth::default());
+
+        let started = std::time::SystemTime::now();
+        server.join(topic, join_opts(true, false)).await?;
+        server.flush().await?;
+        let health = server.health();
+        assert_eq!(health.announces.len(), 1, "{health:?}");
+        assert_eq!(health.announces[0].topic, topic);
+        assert!(
+            health.announces[0].last_ok.is_some_and(|at| at >= started),
+            "a flushed server topic has announced: {health:?}"
+        );
+        assert_eq!(health.announces[0].last_failed, None);
+
+        client.join(topic, join_opts(false, true)).await?;
+        next_conn(&mut server_conns, "the server side").await;
+        next_conn(&mut client_conns, "the client side").await;
+        let (server_health, client_health) = (server.health(), client.health());
+        assert_eq!(server_health.inbound_connections, 1, "{server_health:?}");
+        assert_eq!(server_health.dials_attempted, 0, "{server_health:?}");
+        assert_eq!(client_health.dials_attempted, 1, "{client_health:?}");
+        assert_eq!(client_health.dials_succeeded, 1, "{client_health:?}");
+        assert!(
+            client_health.announces.is_empty(),
+            "a client-only topic announces nothing: {client_health:?}"
+        );
+
+        server.leave(topic).await?;
+        assert!(
+            server.health().announces.is_empty(),
+            "a left topic is forgotten"
+        );
 
         server.destroy().await?;
         client.destroy().await?;

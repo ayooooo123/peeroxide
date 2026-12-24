@@ -70,11 +70,13 @@
 #![deny(clippy::all)]
 
 mod error;
+mod health;
 mod peer_discovery;
 mod peer_info;
 mod swarm;
 
 pub use error::SwarmError;
+pub use health::{SwarmHealth, TopicAnnounce};
 pub use peer_info::{PeerInfo, Priority};
 pub use swarm::{JoinOpts, SwarmConfig, SwarmConnection, SwarmHandle, spawn};
 
